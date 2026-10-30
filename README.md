@@ -4,8 +4,9 @@ Command-line tool that replays a `.waosrec` recording and prints what
 happened before a failure — the event timeline and the execution trace — so
 the output can be fed to an AI assistant during development.
 
-Status: **Phase 0 shipped** — event timeline only. Execution trace is not
-built yet. Design: [`PRD.md`](./PRD.md). Checklist: [`TODO.md`](./TODO.md).
+Status: **Phase 0 shipped**. `--trace` prints block entries for each data
+frame and leaves startup out. Source lines are not built yet. Design:
+[`PRD.md`](./PRD.md). Checklist: [`TODO.md`](./TODO.md).
 
 Related:
 
@@ -31,7 +32,7 @@ Related:
 
 The two layers do not conflict; together they give the full picture. The
 recording format is unchanged — instrumentation happens at replay time.
-Only the event timeline exists today.
+`--trace` adds the block trace on top of the timeline.
 
 ## Usage
 
@@ -41,7 +42,21 @@ From the repo root, after `npm install` and a built `@daemonarium/rpc` /
 ```sh
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session.waosrec
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --format json
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-startup
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-request=1
 ```
+
+`--trace` needs a built `wasmDeterminism` binary
+(`daemonarium/kernel/wasm-determinism/build/wasmDeterminism`). It instruments
+`dump.code` in memory (stdin/stdout) with both `waos.waos_use_mana` and
+`waos.waos_trace`, then prints `trace: fn=<name> block=<name>` lines under
+the data frame that was running. With no further selector, startup
+(`_initialize` / `start`, `frameIndex` -1) is left out and every monitor
+frame is included. The `trace:` section counts printed block entries and
+omitted startup. `--trace-startup`, `--trace-frame`, and `--trace-request`
+replace that default and can be combined. `--trace-request=1` is the data
+frame that handled RPC request `#1`.
 
 `--registry` overrides the default meta registry
 (`module-debugger/fixtures/waosrec.rpc_description.bin`). That blob describes
@@ -107,8 +122,9 @@ npm test --prefix daemonarium/debug/trace-printer
 npm run test:stack --prefix daemonarium/debug/trace-printer
 ```
 
-`test` is the report/args unit suite. `test:stack` records `dbg_echo` and
-`dbg_fail` through the module-debugger harness and runs the CLI. It skips
+`test` runs the report/args unit suite and the `dbg_echo` `--trace` replay
+(`trace.e2e.test.ts`). It needs `dbg_echo.wasm` and `build/wasmDeterminism`.
+`test:stack` records `dbg_echo` and `dbg_fail` through the module-debugger harness and runs the CLI. It skips
 when the wasm modules and `waosrec` binary are not built (the harness still
 looks under `module-debugger/extern/` and `recorder-cpp/build/`).
 
@@ -122,16 +138,20 @@ criterion is met.
   `ReplayRuntime` headless and prints timeline + failure
 - [x] **2. Configurable gas import name in wasm-determinism** — `--gas-module`
   and `--gas-import`; waos uses `waos.waos_use_mana`. `ctest` passed.
-  The trace injector still has to take the same `GasImport` pair.
+  The trace injector uses its own pair of the same shape (`--trace-module` /
+  `--trace-import`).
 - [x] **3. Experiment 2 — DWARF survival** — line tables stay valid but
   point at the wrong ops after `--use-gas`. Phase 2 uses a side-table
   captured at injection time (`PRD.md` §6).
-- [ ] **4. Experiment 3 — Void-import tracer is deterministic** — minimal
-  `TraceInjector` + CLI host import, assert OUT bytes match
+- [x] **4. Experiment 3 — Void-import tracer is deterministic** —
+  `TraceInjector` plus `--trace`. `dbg_echo` replays with the same OUT bytes,
+  and the report shows `fn=` / `block=` lines between the data event and the
+  expect. The loc map is the `waos_trace_loc` custom section.
 - [ ] **5. Experiment 4 — Local value capture** — `local.get` + value import
   after `local.set/tee`, assert determinism, measure volume
-- [ ] **6. Experiment 5 — Trace volume** — measure event count, choose
-  sampling / windowing strategy
+- [x] **6. Experiment 5 — Trace volume** — startup is ~37k block entries and
+  is omitted. One `echo` data frame is 2225, so the print keeps every data
+  frame and the next cut is Phase 2 (`PRD.md` §4.4)
 - [ ] **7. Phase 1 — Function / position trace** — `locId` per function /
   basic block, interleaved with the event timeline
 - [ ] **8. Phase 2 — DWARF line mapping** — resolve `locId` to `file:line`,

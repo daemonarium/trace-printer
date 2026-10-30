@@ -133,7 +133,7 @@ trace injector runs on `dump.code` during replay. The recording format does
 not change; the tracer is optional and can be iterated without re-recording
 fixtures.
 
-### 4.2 Configurable gas import name
+### 4.2 Configurable import names
 
 `wasm-determinism` used to hardcode `(import "env" "wad__useGas")`. The
 production kernel host provides the function as `waos.waos_use_mana`. The
@@ -143,10 +143,42 @@ module namespace and the field name are both configurable (`GasImport` on
 with `--gas-module=waos --gas-import=waos_use_mana`.
 
 Calls inside the module keep the Binaryen name `$wad__useGas`, so a user
-function named `waos_use_mana` does not collide. The trace injector, when it
-exists, takes the same `{ module, name }` pair for its own imports. The
-import type stays `(param i64) -> void`. Hosts coerce that bigint with
-`Number` before adding it to `manaUsed`.
+function named `waos_use_mana` does not collide. The gas import type stays
+`(param i64) -> void`. Hosts coerce that bigint with `Number` before adding
+it to `manaUsed`.
+
+The trace injector takes the same shape of pair (`TraceImport`,
+`--trace` / `--trace-module` / `--trace-import`). Defaults are `env` /
+`wad__trace`. trace-printer builds with `--trace-module=waos
+--trace-import=waos_trace` and also passes the waos gas flags, so a mana
+failure still reproduces. `--trace` does not require `--use-gas`. The
+internal Binaryen name stays `$wad__trace`. The import type is
+`(param i32) -> void`: the argument is a `locId`, not a cost.
+
+The location map travels in the instrumented module, not in a sidecar file.
+`TraceInjector` writes a custom section named `waos_trace_loc`. The payload
+is one compressed RPC value (the same stream the rest of the stack uses),
+with this fixed schema:
+
+```
+trace_loc_entry: object {
+  locId: uint32,
+  functionName: string,
+  blockName: string,
+  instructionOffset: uint32
+}
+trace_loc_map: object { entries: array<trace_loc_entry> }
+```
+
+`locId` is assigned in walk order. `functionName` is the function name, or
+the export name when the function itself is unnamed. `blockName` is the
+Binaryen block name, or empty. `instructionOffset` is the block's ordinal
+inside that function (walk order), not a code-section byte offset: byte
+offsets are not known until the module is written, and gas injection moves
+them. The printer shows an empty block name as `#<instructionOffset>`.
+`readTraceLocMap` scans the section and deserializes it with the same
+`TypeRegistry`. Calls during `_initialize` / `start` are logged with
+`frameIndex` -1. The printer leaves those entries out (§4.4).
 
 ### 4.3 Determinism is the contract
 
@@ -158,11 +190,49 @@ recording's expects.
 
 ### 4.4 Trace volume and sampling
 
-Full per-instruction traces are too large for an AI context window. The
-sweet spot is per basic-block (Phase 1) or per source-line (Phase 2). If
-volume is still too high, the printer limits the trace to a window of N
-frames before the failure, or to the function that threw. Volume is
-measured in the experiments before committing to a strategy.
+Measured on the per-block log from Experiment 3. Local values were not
+part of the count. A readable print is about 2000 block lines.
+
+`dbg_echo`, one `echo` call:
+
+- startup (`frameIndex` < 0): 37154 entries, 1435 functions
+- copy frames: 0
+- `process_data_event`: 2225 entries, 525 functions
+- CLI stdout before this cut: 2385134 bytes
+
+`dbg_fail`, `ok()` then `boom()` (trap, exit 2):
+
+- startup: 39251 entries, 1439 functions
+- `ok` data frame: 1538 entries, 465 functions
+- `boom` data frame: 566 entries, 186 functions
+- copy frames: 0
+- CLI stdout before this cut: 2505083 bytes
+
+The default stays per basic block. Per-instruction is rejected: startup
+alone is about 37k block entries, and an instruction trace is a multiple
+of that. Per-source-line is a label change for Phase 2, not a smaller
+stream. Collapsing consecutive identical lines can wait until lines exist.
+
+The host keeps the full log. The default print omits `frameIndex` < 0,
+which is libc++ and `start`, and prints every monitor frame. The timeline
+is the only copy of the block lines. The trailing `trace:` section is one
+count of printed entries and omitted startup. Copy frames added no block
+entries on these fixtures. After this cut the same CLI runs print 60281
+bytes (`echo`) and 57126 bytes (`fail`).
+
+An explicit selector replaces that default, and several selectors union.
+`--trace-startup` prints the startup calls. `--trace-frame=4`,
+`--trace-frame=1:4`, `--trace-frame=4:`, and `--trace-frame=:2` pick
+monitor frames. `--trace-request=1` picks the `process_data_event` that
+ran that RPC request, because the request bytes sit on a copy frame and
+the blocks run on the following data frame. The event list stays whole
+either way. `--trace-window` will be another selector into this same set.
+
+A single data frame can pass the 2000-line budget (`echo` is 2225, and
+that includes RPC dispatch). There is no function allowlist and no
+`--trace-window`. A frame window does not make one C++ call fit; the next
+cut is Phase 2. Until then every `process_data_event` frame is printed,
+including `ok()` in front of `boom()`.
 
 ### 4.5 Reuse, do not fork, the replay runtime
 
@@ -184,15 +254,19 @@ Ordered cheapest first. Each de-risks one unknown.
    end.
 2. **DWARF survival.** Done. A `-g -O0` wasm32 `calc` (loop, if/else) was
    passed through `wasmDeterminism --use-gas`. Decision in §6: side-table.
-3. **Void-import tracer is deterministic.** Minimal `TraceInjector` inserts
-   `call $wad__trace(i32 locId)` at block starts. Replay a fixture, assert
-   OUT bytes still match. Proves the injector pattern is safe for tracer
-   imports.
+3. **Void-import tracer is deterministic.** Done. `TraceInjector` inserts
+   `call $wad__trace(i32 locId)` as the first call of every real block, and
+   stores the loc map in the `waos_trace_loc` custom section (§4.2). A
+   `dbg_echo` replay with `--trace` keeps the same OUT bytes as the
+   uninstrumented run, and the report prints `fn=` / `block=` lines between
+   the data event and the following expect.
 4. **Local value capture.** Extend the tracer to insert `local.get` + a value
    import after `local.set/tee`. Assert determinism again. Measures module
    size growth and trace event count.
-5. **Trace volume.** From experiments 3-4, measure event count for a typical
-   session before failure. Decides the sampling / windowing strategy.
+5. **Trace volume.** Done. Counts are in §4.4. The print drops startup and
+   the second copy of the log, and keeps every data frame. One `echo` data
+   frame is 2225 block entries, so a frame window is not enough; the next
+   cut is Phase 2.
 
 Experiments 1-2 can run in parallel. Experiments 3-5 are sequential and
 build on the tracer from experiment 3.

@@ -10,6 +10,7 @@ import {
   formatReportJson,
   type ReportInput,
 } from '../../src/report.js'
+import { resolveTraceFrames } from '../../src/traceSelection.js'
 import { sampleRpcReport } from './rpcSample.js'
 
 function dump(): RecordingDump {
@@ -117,6 +118,135 @@ describe('formatReport', () => {
     expect(text).to.include('error: unreachable')
     expect(text).to.include('[1] anchor process_error_event sock=0 error="unreachable"')
     expect(text).to.include('expect matches: 1')
+  })
+
+  it('interleaves a block trace under the frame that ran it', () => {
+    const report = input({
+      frames: [
+        frame('process_data_event', 'stimulus'),
+        frame('process_copy_event', 'expect', { payload: new Uint8Array(1) }),
+      ],
+      state: { index: 2, expectMatches: 1, stopped: true },
+      trace: [{
+        frameIndex: 0,
+        locId: 3,
+        functionName: 'echo',
+        blockName: '',
+        instructionOffset: 2,
+        manaUsed: 10,
+      }],
+    })
+    const text = formatReport(report)
+    const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    const lines = timeline.split('\n')
+    const dataAt = lines.findIndex((line) => line.includes('process_data_event'))
+    const expectAt = lines.findIndex((line) => line.includes('] expect '))
+    expect(lines[dataAt + 1]).to.equal('  trace: fn=echo block=#2')
+    expect(expectAt).to.be.greaterThan(dataAt + 1)
+    expect(text).to.include('printed: 1 block entries, omitted startup: 0')
+    expect(text).to.not.include('[frame 0] trace:')
+  })
+
+  it('omits startup traces and counts them once', () => {
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [
+        {
+          frameIndex: -1,
+          locId: 1,
+          functionName: 'start',
+          blockName: 'block',
+          instructionOffset: 0,
+          manaUsed: 0,
+        },
+        {
+          frameIndex: 0,
+          locId: 3,
+          functionName: 'echo',
+          blockName: '',
+          instructionOffset: 2,
+          manaUsed: 10,
+        },
+      ],
+    })
+    const text = formatReport(report)
+    const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    expect(timeline).to.not.include('fn=start')
+    expect(timeline).to.include('  trace: fn=echo block=#2')
+    expect(text).to.include('printed: 1 block entries, omitted startup: 1')
+    expect(text).to.not.include('[frame -1]')
+    const json = JSON.parse(formatReportJson(report)) as { trace: { functionName: string }[] }
+    expect(json.trace.map((entry) => entry.functionName)).to.deep.equal(['echo'])
+  })
+
+  it('prints startup when that fragment is selected', () => {
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [
+        {
+          frameIndex: -1,
+          locId: 1,
+          functionName: 'start',
+          blockName: 'block',
+          instructionOffset: 0,
+          manaUsed: 0,
+        },
+        {
+          frameIndex: 0,
+          locId: 3,
+          functionName: 'echo',
+          blockName: '',
+          instructionOffset: 2,
+          manaUsed: 10,
+        },
+      ],
+      traceFrames: new Set([-1]),
+      traceSelectionLabel: 'startup',
+    })
+    const text = formatReport(report)
+    const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    const lines = timeline.split('\n').filter((line) => line.length > 0)
+    expect(lines[0]).to.equal('trace: fn=start block=block')
+    expect(timeline).to.not.include('fn=echo')
+    expect(text).to.include('printed: 1 block entries (startup), omitted: 1')
+  })
+
+  it('prints block lines only for the selected frame', () => {
+    const report = input({
+      frames: [
+        frame('process_data_event', 'stimulus'),
+        frame('process_data_event', 'stimulus'),
+      ],
+      state: { index: 2, expectMatches: 0, stopped: true },
+      trace: [
+        {
+          frameIndex: 0,
+          locId: 1,
+          functionName: 'ok',
+          blockName: '',
+          instructionOffset: 0,
+          manaUsed: 1,
+        },
+        {
+          frameIndex: 1,
+          locId: 2,
+          functionName: 'boom',
+          blockName: '',
+          instructionOffset: 0,
+          manaUsed: 2,
+        },
+      ],
+      traceFrames: new Set([1]),
+      traceSelectionLabel: 'frame 1',
+    })
+    const text = formatReport(report)
+    expect(text).to.include('  trace: fn=boom block=#0')
+    expect(text).to.not.include('fn=ok')
+    expect(text).to.include('printed: 1 block entries (frame 1), omitted: 1')
+    const json = JSON.parse(formatReportJson(report)) as { trace: { functionName: string }[] }
+    expect(json.trace.map((entry) => entry.functionName)).to.deep.equal(['boom'])
   })
 })
 
@@ -343,12 +473,88 @@ describe('formatReport rpc messages', () => {
   })
 })
 
+describe('resolveTraceFrames', () => {
+  const frames = [
+    frame('process_copy_event', 'stimulus'),
+    frame('process_data_event', 'stimulus'),
+    frame('process_copy_event', 'expect', { payload: new Uint8Array(1) }),
+  ]
+  const messages = [{
+    direction: 'in' as const,
+    socket: 0,
+    frameIndices: [0],
+    rpc: { kind: 'request', requestId: '1' },
+  }]
+
+  it('resolves request 1 to the following data frame', () => {
+    const resolved = resolveTraceFrames(
+      { startup: false, frames: [], requests: [1] },
+      frames,
+      messages
+    )
+    expect(resolved).to.be.instanceOf(Set)
+    expect([...(resolved as Set<number>)]).to.deep.equal([1])
+  })
+
+  it('unions startup with that request', () => {
+    const resolved = resolveTraceFrames(
+      { startup: true, frames: [], requests: [1] },
+      frames,
+      messages
+    )
+    expect([...(resolved as Set<number>)]).to.deep.equal([-1, 1])
+  })
+
+  it('rejects an unknown request and a frame past the end', () => {
+    expect(() => resolveTraceFrames(
+      { startup: false, frames: [], requests: [9] },
+      frames,
+      messages
+    )).to.throw(/unknown request 9/)
+    expect(() => resolveTraceFrames(
+      { startup: false, frames: [{ raw: '9', from: 9, to: 9 }], requests: [] },
+      frames,
+      messages
+    )).to.throw(/past the end/)
+  })
+})
+
 describe('parseArgs', () => {
   it('reads a path, registry, and format', () => {
     const args = parseArgs(['rec.waosrec', '--registry', 'reg.bin', '--format', 'json'])
     expect(args.path).to.equal('rec.waosrec')
     expect(args.registry).to.equal('reg.bin')
     expect(args.format).to.equal('json')
+    expect(args.trace).to.equal(false)
+  })
+
+  it('accepts --trace', () => {
+    const args = parseArgs(['rec.waosrec', '--trace'])
+    expect(args.trace).to.equal(true)
+    expect(args.traceSelection.startup).to.equal(false)
+    expect(args.traceSelection.frames).to.have.length(0)
+    expect(args.traceSelection.requests).to.have.length(0)
+  })
+
+  it('parses startup, frame ranges, and request ids', () => {
+    const args = parseArgs([
+      'rec.waosrec',
+      '--trace',
+      '--trace-startup',
+      '--trace-frame=1:4',
+      '--trace-frame',
+      '4:',
+      '--trace-request=#2',
+    ])
+    expect(args.traceSelection.startup).to.equal(true)
+    expect(args.traceSelection.frames.map((spec) => spec.raw)).to.deep.equal(['1:4', '4:'])
+    expect(args.traceSelection.requests).to.deep.equal([2])
+  })
+
+  it('rejects a trace selector without --trace', () => {
+    expect(() => parseArgs(['rec.waosrec', '--trace-frame=1'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-frame='])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-request=nope'])).to.throw(CliUsageError)
   })
 
   it('rejects a missing path', () => {

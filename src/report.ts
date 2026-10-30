@@ -10,16 +10,31 @@ import type {
   RecordingDump,
   ReplayState,
 } from '@daemonarium/replay'
+import { isSelectedFrame, type ResolvedTraceFrames } from './traceSelection.js'
 
 export type ReplayOutcome = 'clean' | 'replay-error' | 'stopped'
 
 const LIFECYCLE = new Set(['process_error_event', 'process_killed_event'])
+
+export interface TraceReportEntry {
+  frameIndex: number
+  locId: number
+  functionName: string
+  blockName: string
+  instructionOffset: number
+  manaUsed: number
+}
 
 export interface ReportInput {
   dump: RecordingDump
   frames: DecodedFrame[]
   state: Pick<ReplayState, 'index' | 'expectMatches' | 'stopped' | 'lastError'>
   error?: { message: string }
+  trace?: TraceReportEntry[]
+  /** Resolved print set. Omitted or 'default' keeps every frameIndex >= 0. */
+  traceFrames?: ResolvedTraceFrames
+  /** Present when an explicit selector replaced the default. */
+  traceSelectionLabel?: string
 }
 
 export function classifyOutcome(input: ReportInput): ReplayOutcome {
@@ -145,18 +160,59 @@ function headerLines(dump: RecordingDump, frames: DecodedFrame[]): string[] {
   ]
 }
 
+export function traceLine(entry: TraceReportEntry): string {
+  const fn = entry.functionName.length > 0 ? entry.functionName : '?'
+  const block = entry.blockName.length > 0 ? entry.blockName : `#${entry.instructionOffset}`
+  return `trace: fn=${fn} block=${block}`
+}
+
+function printedTrace(entries: TraceReportEntry[], frames: ResolvedTraceFrames | undefined): TraceReportEntry[] {
+  return entries.filter((entry) => isSelectedFrame(frames, entry.frameIndex))
+}
+
+function timelineLines(input: ReportInput): string[] {
+  const lines: string[] = []
+  const printed = printedTrace(input.trace ?? [], input.traceFrames)
+  for (const entry of printed) {
+    if (entry.frameIndex < 0) lines.push(traceLine(entry))
+  }
+  input.frames.forEach((frame, index) => {
+    lines.push(frameLine(index, frame))
+    for (const entry of printed) {
+      if (entry.frameIndex === index) lines.push(`  ${traceLine(entry)}`)
+    }
+  })
+  return lines
+}
+
+function traceSection(input: ReportInput): string[] {
+  const entries = input.trace ?? []
+  const printed = printedTrace(entries, input.traceFrames).length
+  const omitted = entries.length - printed
+  const explicit = input.traceFrames && input.traceFrames !== 'default'
+  if (!explicit) {
+    return ['trace:', `printed: ${printed} block entries, omitted startup: ${omitted}`]
+  }
+  const name = input.traceSelectionLabel ? ` (${input.traceSelectionLabel})` : ''
+  return ['trace:', `printed: ${printed} block entries${name}, omitted: ${omitted}`]
+}
+
 export function formatReport(input: ReportInput): string {
   const outcome = classifyOutcome(input)
   const lines = [
     ...headerLines(input.dump, input.frames),
     '',
     'timeline:',
-    ...input.frames.map((frame, index) => frameLine(index, frame)),
+    ...timelineLines(input),
     '',
     'messages:',
     ...reportMessages(input),
     '',
   ]
+  if (input.trace) {
+    lines.push(...traceSection(input))
+    lines.push('')
+  }
 
   if (outcome === 'clean') {
     lines.push('result: clean')
@@ -199,8 +255,17 @@ export function formatReportJson(input: ReportInput): string {
       ?? (outcome === 'stopped' && at !== null
         ? String(input.frames[at]?.header.error ?? '')
         : null),
-    timeline: input.frames.map((frame, index) => frameLine(index, frame)),
+    timeline: timelineLines(input),
     messages: reportMessages(input),
+    trace: input.trace ? printedTrace(input.trace, input.traceFrames).map((entry) => ({
+      frameIndex: entry.frameIndex,
+      locId: entry.locId,
+      functionName: entry.functionName,
+      blockName: entry.blockName,
+      instructionOffset: entry.instructionOffset,
+      manaUsed: entry.manaUsed,
+      line: traceLine(entry),
+    })) : null,
   }
   return JSON.stringify(body, null, 2) + '\n'
 }

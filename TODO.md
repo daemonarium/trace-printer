@@ -55,8 +55,8 @@ timeline + failure that an AI can use as context.
 - [x] When processing for the waos kernel, the import is `waos.waos_use_mana`
 - [x] `ctest` (`wasmDeterminismTests`) passes, including the default-name
   cases and `sample_if.wasm`
-- [ ] Trace injector (later phases) takes the same `GasImport` pair for its
-  own import names
+- [x] Trace injector takes a `TraceImport` pair (same shape as `GasImport`):
+  `--trace-module` / `--trace-import`, default `env` / `wad__trace`
 
 **Done when:** `wasmDeterminism --use-gas --gas-module=waos --gas-import=waos_use_mana`
 produces a module that links against the production kernel host, and
@@ -80,15 +80,15 @@ surviving DWARF or via a side-table.
 
 ## 4. Experiment 3 — Void-import tracer is deterministic
 
-- [ ] Minimal `TraceInjector` in `wasm-determinism` modeled on
+- [x] Minimal `TraceInjector` in `wasm-determinism` modeled on
   `UseGasInjector`, inserts `call $wad__trace(i32 locId)` at block starts
-- [ ] Emits a location map `locId → (function, block, instruction offset)`
-  alongside the instrumented module
-- [ ] CLI replay host extends `ReplayHost` with the `wad__trace` import that
+- [x] Emits a location map `locId → (function, block, instruction offset)`
+  in the `waos_trace_loc` custom section of the instrumented module
+- [x] CLI replay host extends `ReplayHost` with the `waos_trace` import that
   appends `(locId, manaUsed)` to an in-memory log
-- [ ] Replay a fixture with the instrumented module, assert OUT bytes match
-  the recording's expects
-- [ ] Print the trace interleaved with the event timeline
+- [x] Replay a fixture with the instrumented module, assert OUT bytes match
+  the recording's expects (`dbg_echo`, `trace.e2e.test.ts`)
+- [x] Print the trace interleaved with the event timeline
 
 **Done when:** a fixture replays with identical OUT bytes and the printed
 trace shows function / block entries in the right order.
@@ -111,11 +111,13 @@ holds; volume numbers are recorded for experiment 5.
 
 ## 6. Experiment 5 — Trace volume
 
-- [ ] From experiments 4-5, count trace events for a typical pre-failure
-  session
-- [ ] Decide per-instruction vs per-basic-block vs per-source-line default
-- [ ] If too large, implement a failure-windowed trace (N frames before the
-  error) or a single-function trace (the function that threw)
+- [x] Counted block entries on `dbg_echo` (one call) and `dbg_fail`
+  (`ok` then `boom`). Startup is ~37k entries; one data frame is 566–2225
+- [x] Default stays per-block. Per-instruction is rejected. Per-source-line
+  is a Phase 2 label, not a smaller stream
+- [x] The print omits startup and the duplicate `trace:` dump. Data frames
+  stay, including `ok()` before the trap. No function allowlist: `echo`
+  alone is 2225 lines, so the next cut is Phase 2
 
 **Done when:** a sampling / windowing strategy is chosen and noted in
 `PRD.md` §4.4.
