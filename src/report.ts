@@ -22,6 +22,9 @@ export interface TraceReportEntry {
   functionName: string
   blockName: string
   instructionOffset: number
+  file: string
+  line: number
+  column: number
   manaUsed: number
 }
 
@@ -160,10 +163,19 @@ function headerLines(dump: RecordingDump, frames: DecodedFrame[]): string[] {
   ]
 }
 
+function sourceSuffix(entry: TraceReportEntry): string {
+  if (!entry.line) return ''
+  const file = entry.file ?? ''
+  if (!file) return ''
+  const base = file.replace(/^.*[/\\]/, '')
+  if (!base) return ''
+  return ` ${base}:${entry.line}`
+}
+
 export function traceLine(entry: TraceReportEntry): string {
   const fn = entry.functionName.length > 0 ? entry.functionName : '?'
   const block = entry.blockName.length > 0 ? entry.blockName : `#${entry.instructionOffset}`
-  return `trace: fn=${fn} block=${block}`
+  return `trace: fn=${fn} block=${block}${sourceSuffix(entry)}`
 }
 
 function printedTrace(entries: TraceReportEntry[], frames: ResolvedTraceFrames | undefined): TraceReportEntry[] {
@@ -263,8 +275,11 @@ export function formatReportJson(input: ReportInput): string {
       functionName: entry.functionName,
       blockName: entry.blockName,
       instructionOffset: entry.instructionOffset,
+      file: entry.file ?? '',
+      line: entry.line ?? 0,
+      column: entry.column ?? 0,
       manaUsed: entry.manaUsed,
-      line: traceLine(entry),
+      text: traceLine(entry),
     })) : null,
   }
   return JSON.stringify(body, null, 2) + '\n'

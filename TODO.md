@@ -70,11 +70,11 @@ produces a module that links against the production kernel host, and
 - [x] `llvm-dwarfdump` the original, save line table
 - [x] Run `wasmDeterminism --use-gas` on it
 - [x] `llvm-dwarfdump` the output, compare line table
-- [x] Document whether DWARF survives, and if not, what the side-table
-  approach would cost
+- [x] Document whether DWARF survives. The line table survives; objdump
+  smears the inserted calls
 
-**Done when:** a written decision in `PRD.md` §6 says Phase 2 maps via
-surviving DWARF or via a side-table.
+**Done when:** a written decision in `PRD.md` §6 says the line table
+survives and Phase 2 copies the original expression's location.
 
 ---
 
@@ -117,7 +117,7 @@ holds; volume numbers are recorded for experiment 5.
   is a Phase 2 label, not a smaller stream
 - [x] The print omits startup and the duplicate `trace:` dump. Data frames
   stay, including `ok()` before the trap. No function allowlist: `echo`
-  alone is 2225 lines, so the next cut is Phase 2
+  alone is 2225 lines. Phase 2 labels those lines with `file:line`
 
 **Done when:** a sampling / windowing strategy is chosen and noted in
 `PRD.md` §4.4.
@@ -126,11 +126,11 @@ holds; volume numbers are recorded for experiment 5.
 
 ## 7. Phase 1 — Function / position trace
 
-- [ ] `TraceInjector` produces a stable `locId` per function / basic block
-- [ ] CLI host collects the trace log
-- [ ] Printer interleaves the trace with the Layer A event timeline
-- [ ] Determinism asserted on all fixtures
-- [ ] Documented in `README.md` with a usage example
+- [x] `TraceInjector` produces a stable `locId` per function / basic block
+- [x] CLI host collects the trace log
+- [x] Printer interleaves the trace with the Layer A event timeline
+- [x] Determinism: `dbg_echo` OUT bytes match, `dbg_fail` exits 2
+- [x] Documented in `README.md` with a usage example
 
 **Done when:** `trace-printer <recording>` prints a combined
 event + function-trace report for a failing recording.
@@ -139,9 +139,9 @@ event + function-trace report for a failing recording.
 
 ## 8. Phase 2 — DWARF line mapping
 
-- [ ] Resolve `locId` to `file:line` using the decision from experiment 2
-- [ ] Printer shows source lines instead of / alongside block ids
-- [ ] Falls back to block ids when DWARF is absent (release builds)
+- [x] Resolve `locId` to `file:line` from the original expression's location
+- [x] Printer shows `file:line` beside `fn` / `block`
+- [x] Falls back to `fn` / `block` when DWARF is absent (release builds)
 
 **Done when:** a debug-built fixture prints source-line-annotated trace, and
 a release-built fixture falls back to function / block ids.
@@ -162,11 +162,12 @@ points, or a follow-up design doc exists for the interpreter approach.
 
 ## 10. Polish
 
-- [ ] `README.md` usage section with examples for both layers
-- [ ] Exit codes: 0 on clean replay, non-zero on replay error
-- [ ] `--trace` / `--no-trace` flag to toggle Layer B
+- [x] `README.md` usage section with examples for both layers
+- [x] Exit codes: 0 on clean replay, non-zero on replay error
+- [x] `--trace` flag to turn on Layer B
+- [ ] `--no-trace` flag to turn Layer B off
 - [ ] `--trace-window N` flag for failure-windowed trace
-- [ ] Tests under `trace-printer/ts-test/` covering baseline + Phase 1
+- [x] Tests under `trace-printer/ts-test/` covering baseline + Phase 1
 
 **Done when:** the CLI is usable from the repo root with documented flags and
 has passing tests.

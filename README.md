@@ -4,8 +4,10 @@ Command-line tool that replays a `.waosrec` recording and prints what
 happened before a failure — the event timeline and the execution trace — so
 the output can be fed to an AI assistant during development.
 
-Status: **Phase 0 shipped**. `--trace` prints block entries for each data
-frame and leaves startup out. Source lines are not built yet. Design:
+Status: **Phase 2 source lines shipped**. `--trace` prints
+`trace: fn=<name> block=<name>` for each data frame and leaves startup out.
+A module with DWARF appends ` <file>:<line>`. A release module stays on
+`fn` / `block`. Design:
 [`PRD.md`](./PRD.md). Checklist: [`TODO.md`](./TODO.md).
 
 Related:
@@ -50,8 +52,10 @@ npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace -
 `--trace` needs a built `wasmDeterminism` binary
 (`daemonarium/kernel/wasm-determinism/build/wasmDeterminism`). It instruments
 `dump.code` in memory (stdin/stdout) with both `waos.waos_use_mana` and
-`waos.waos_trace`, then prints `trace: fn=<name> block=<name>` lines under
-the data frame that was running. With no further selector, startup
+`waos.waos_trace`, then prints a block line under the data frame that was
+running. A block with a source line prints
+`trace: fn=calc block=block calc.c:11`. A block with no DWARF stays
+`trace: fn=5467 block=#2`. With no further selector, startup
 (`_initialize` / `start`, `frameIndex` -1) is left out and every monitor
 frame is included. The `trace:` section counts printed block entries and
 omitted startup. `--trace-startup`, `--trace-frame`, and `--trace-request`
@@ -122,8 +126,10 @@ npm test --prefix daemonarium/debug/trace-printer
 npm run test:stack --prefix daemonarium/debug/trace-printer
 ```
 
-`test` runs the report/args unit suite and the `dbg_echo` `--trace` replay
-(`trace.e2e.test.ts`). It needs `dbg_echo.wasm` and `build/wasmDeterminism`.
+`test` runs the report/args unit suite, the `dbg_echo` `--trace` replay
+(`trace.e2e.test.ts`), and the clang `-g` `calc.c` line check
+(`traceDwarf.test.ts`, skipped when that clang is absent). It needs
+`dbg_echo.wasm` and `build/wasmDeterminism`.
 `test:stack` records `dbg_echo` and `dbg_fail` through the module-debugger harness and runs the CLI. It skips
 when the wasm modules and `waosrec` binary are not built (the harness still
 looks under `module-debugger/extern/` and `recorder-cpp/build/`).
@@ -140,9 +146,9 @@ criterion is met.
   and `--gas-import`; waos uses `waos.waos_use_mana`. `ctest` passed.
   The trace injector uses its own pair of the same shape (`--trace-module` /
   `--trace-import`).
-- [x] **3. Experiment 2 — DWARF survival** — line tables stay valid but
-  point at the wrong ops after `--use-gas`. Phase 2 uses a side-table
-  captured at injection time (`PRD.md` §6).
+- [x] **3. Experiment 2 — DWARF survival** — the line table survives
+  `--use-gas`. The lookup is the original expression's location, not the
+  inserted call (`PRD.md` §6).
 - [x] **4. Experiment 3 — Void-import tracer is deterministic** —
   `TraceInjector` plus `--trace`. `dbg_echo` replays with the same OUT bytes,
   and the report shows `fn=` / `block=` lines between the data event and the
@@ -151,15 +157,17 @@ criterion is met.
   after `local.set/tee`, assert determinism, measure volume
 - [x] **6. Experiment 5 — Trace volume** — startup is ~37k block entries and
   is omitted. One `echo` data frame is 2225, so the print keeps every data
-  frame and the next cut is Phase 2 (`PRD.md` §4.4)
-- [ ] **7. Phase 1 — Function / position trace** — `locId` per function /
-  basic block, interleaved with the event timeline
-- [ ] **8. Phase 2 — DWARF line mapping** — resolve `locId` to `file:line`,
-  fall back to block ids for release builds
+  frame. Phase 2 labels those lines with `file:line` (`PRD.md` §4.4)
+- [x] **7. Phase 1 — Function / position trace** — `locId` per function /
+  basic block, interleaved with the event timeline. `dbg_echo` OUT bytes
+  match and `dbg_fail` exits 2
+- [x] **8. Phase 2 — DWARF line mapping** — `file:line` beside `fn` /
+  `block` when the module has DWARF, and `fn` / `block` alone when it does
+  not
 - [ ] **9. Phase 3 — Variable values** — injection + DWARF local mapping or
   C++ interpreter / stepper (decided after Phase 2)
-- [ ] **10. Polish** — flags (`--trace`, `--trace-window N`), exit codes,
-  tests under `trace-printer/ts-test/`
+- [ ] **10. Polish** — usage, exit codes, `--trace`, and the tests are in
+  place. `--no-trace` and `--trace-window N` are still open
 
 ## Phasing summary
 

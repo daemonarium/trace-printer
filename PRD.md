@@ -6,7 +6,7 @@ development.
 
 Related:
 
-- Replay runtime: [module-debugger `src/replay/`](../module-debugger/src/replay/)
+- Replay runtime: [`@daemonarium/replay`](../replay/)
 - Recording format and semantics: [module-debugger `RECORDING_DEBUGGER.md`](../module-debugger/RECORDING_DEBUGGER.md)
 - Recorder design: [recorder-cpp `DESIGN.md`](../recorder-cpp/DESIGN.md)
 - Binaryen injection pattern: [wasm-determinism `src/use-gas-injector.cpp`](../../kernel/wasm-determinism/src/use-gas-injector.cpp)
@@ -46,7 +46,7 @@ failed."
 ### Layer A — Event timeline (no instrumentation)
 
 Runs the existing headless `ReplayRuntime` from
-[`module-debugger/src/replay/`](../module-debugger/src/replay/) in Node:
+[`@daemonarium/replay`](../replay/) in Node:
 
 - `loadWaosrec` / `loadSessionDir` → `ReplayRuntime.create` → `run()`.
 - On `ReplayError`, print the dump header, the ordered frame timeline
@@ -65,8 +65,9 @@ replays the same events, and collects a trace:
   source-line boundaries).
 - The CLI host provides the trace import and appends `(locId, manaUsed)` to
   an in-memory log.
-- A location map `locId → (function, block, instruction offset)` is emitted
-  alongside the module so the printer can resolve ids to readable positions.
+- A location map `locId → (function, block, instruction offset, file, line,
+  column)` is emitted in the module so the printer can resolve ids to
+  readable positions. `line` is 0 when the module has no DWARF.
 - Gas injection (`--use-gas`) is kept on at the same time so
   `mana limit exceeded` failures reproduce.
 
@@ -101,11 +102,16 @@ expects.
 
 ### Phase 2 — DWARF line mapping
 
-Resolve `locId` to `file:line` from a side-table captured at injection time.
-The instrumented module's `.debug_line` is not that map: Experiment 2 showed
-it stays valid but points at the wrong instructions after `--use-gas`. The
-printer shows source lines instead of block ids, and falls back to
-function / block ids when the input wasm has no DWARF.
+The instrumented module's `.debug_line` is the map. Binaryen keeps each
+original expression's `file:line:column` and writes that line back at the
+expression's new address. The loc map copies that location. The lookup is
+the original expression, not the address of the inserted `call $wad__trace`
+or `call $wad__useGas` (`llvm-objdump -l` smears a neighboring line onto
+those calls).
+
+The printer keeps `trace: fn=<name> block=<name>` and, when `line` is
+greater than 0, appends ` <file>:<line>` using the file's basename. A module
+with no DWARF leaves `line` at 0, so the line stays `fn` / `block`.
 
 ### Phase 3 — Variable values
 
@@ -165,7 +171,10 @@ trace_loc_entry: object {
   locId: uint32,
   functionName: string,
   blockName: string,
-  instructionOffset: uint32
+  instructionOffset: uint32,
+  file: string,
+  line: uint32,
+  column: uint32
 }
 trace_loc_map: object { entries: array<trace_loc_entry> }
 ```
@@ -176,9 +185,11 @@ Binaryen block name, or empty. `instructionOffset` is the block's ordinal
 inside that function (walk order), not a code-section byte offset: byte
 offsets are not known until the module is written, and gas injection moves
 them. The printer shows an empty block name as `#<instructionOffset>`.
-`readTraceLocMap` scans the section and deserializes it with the same
-`TypeRegistry`. Calls during `_initialize` / `start` are logged with
-`frameIndex` -1. The printer leaves those entries out (§4.4).
+`file` is empty and `line` / `column` are 0 when the anchor expression has
+no debug location. When `line` is greater than 0 the printer appends
+` <basename>:<line>`. `readTraceLocMap` scans the section and deserializes
+it with the same `TypeRegistry`. Calls during `_initialize` / `start` are
+logged with `frameIndex` -1. The printer leaves those entries out (§4.4).
 
 ### 4.3 Determinism is the contract
 
@@ -231,13 +242,14 @@ either way. `--trace-window` will be another selector into this same set.
 A single data frame can pass the 2000-line budget (`echo` is 2225, and
 that includes RPC dispatch). There is no function allowlist and no
 `--trace-window`. A frame window does not make one C++ call fit; the next
-cut is Phase 2. Until then every `process_data_event` frame is printed,
-including `ok()` in front of `boom()`.
+cut is a label, not a shorter log. Phase 2 appends `file:line` on the
+same block entries. Every `process_data_event` frame is printed, including
+`ok()` in front of `boom()`.
 
 ### 4.5 Reuse, do not fork, the replay runtime
 
 `ReplayRuntime` and `ReplayHost` in
-[`module-debugger/src/replay/`](../module-debugger/src/replay/) are reused.
+[`@daemonarium/replay`](../replay/) are reused.
 The CLI host extends `ReplayHost` with the trace imports; it does not
 duplicate the replay logic. The only browser-specific bit (`debugger;` in
 `callSocketData`, gated by `breakBeforeSocketData`) is already off by
@@ -253,7 +265,8 @@ Ordered cheapest first. Each de-risks one unknown.
    and prints the timeline + failure. Proves the headless path works end to
    end.
 2. **DWARF survival.** Done. A `-g -O0` wasm32 `calc` (loop, if/else) was
-   passed through `wasmDeterminism --use-gas`. Decision in §6: side-table.
+   passed through `wasmDeterminism --use-gas`. The line table survives.
+   Decision in §6: copy the original expression's location.
 3. **Void-import tracer is deterministic.** Done. `TraceInjector` inserts
    `call $wad__trace(i32 locId)` as the first call of every real block, and
    stores the loc map in the `waos_trace_loc` custom section (§4.2). A
@@ -265,8 +278,8 @@ Ordered cheapest first. Each de-risks one unknown.
    size growth and trace event count.
 5. **Trace volume.** Done. Counts are in §4.4. The print drops startup and
    the second copy of the log, and keeps every data frame. One `echo` data
-   frame is 2225 block entries, so a frame window is not enough; the next
-   cut is Phase 2.
+   frame is 2225 block entries, so a frame window is not enough. Phase 2
+   labels those entries with `file:line`.
 
 Experiments 1-2 can run in parallel. Experiments 3-5 are sequential and
 build on the tracer from experiment 3.
@@ -275,31 +288,30 @@ build on the tracer from experiment 3.
 
 ## 6. Open questions
 
-- **DWARF (decided, Experiment 2).** Phase 2 uses a side-table, not the line
-  table of the instrumented module.
+- **DWARF (decided).** The instrumented module's `.debug_line` is the map.
+  The lookup is the original expression's location, not the address of the
+  inserted call.
 
-  Fixture: 14-line C function, `clang --target=wasm32 -g -O0` and `wasm-ld`,
-  then `wasmDeterminism --use-gas`. `llvm-dwarfdump --verify` is clean before
-  and after. `.debug_line` is still there (0x9d bytes → 0x137). The same
-  `is_stmt` lines remain, in the same order: 1, 2, 3, 4, 5, 6, 7, 3, 10, 11,
-  13. Addresses moved by uneven deltas, so Binaryen rewrote the program
-  instead of leaving a stale copy.
+  Experiment 2: a `-g -O0` wasm32 `calc` (loop, if/else),
+  `clang --target=wasm32` and `wasm-ld`, then `wasmDeterminism --use-gas`.
+  `llvm-dwarfdump --verify` is clean before and after. `.debug_line` is
+  still there (0x9d bytes → 0x137). The same `is_stmt` lines remain, in the
+  same order: 1, 2, 3, 4, 5, 6, 7, 3, 10, 11, 13. Addresses moved by uneven
+  deltas, so Binaryen rewrote the program and the line table survived.
 
-  The rewrite is not instruction-accurate. `llvm-objdump -d -l` shows the
-  inserted `i64.const` / `call $wad__useGas` pairs taking a neighboring source
-  line, and original ops sliding onto the next statement. `acc += i` moved
-  from line 11 to line 13, which is `return`. The injector also adds blocks
-  and an `unreachable`, so a line lookup at a trace address in the output
-  names the wrong statement. Module size went from 1187 bytes to 1593.
+  `llvm-objdump -d -l` smears a neighboring line onto the inserted
+  `i64.const` / `call $wad__useGas` pairs. Those calls are not the
+  statement. The original expression still has its line, and that is the
+  line Binaryen writes back at the expression's new address. Phase 2 copies
+  `file`, `line`, and `column` from that expression into the loc map, one
+  record per block. A release build with no DWARF leaves `line` at 0, and
+  the printer stays on `fn` / `block`.
 
-  The side-table is recorded when the injector still has the original
-  expression's debug location: `locId → file, line, column`, one record per
-  trace point (a basic block, not an instruction). This function gained 9 gas
-  calls; at a few bytes per record the table is far smaller than the code
-  growth. A release build with no DWARF stores the locId and leaves file:line
-  empty, and the printer falls back to function / block ids.
+  `tests/fixtures/calc.c` is compiled with the reflection-toolchain clang
+  (`--target=wasm32 -g -O0`, then `wasm-ld`) when that clang is present.
+  `traceDwarf.test.ts` asserts an entry whose file ends with `calc.c` and
+  whose line is one of the source lines. `dbg_echo` has no DWARF and still
+  prints `trace: fn=`.
 
-- Is per-source-line trace volume acceptable for AI context, or do we need a
-  failure-windowed trace? (Experiment 5.)
 - For Phase 3 variable values, is injection + DWARF local mapping enough, or
   do we need a C++ interpreter / stepper? Decided after Phase 2.

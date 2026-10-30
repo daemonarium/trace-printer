@@ -147,6 +147,31 @@ describe('formatReport', () => {
     expect(text).to.not.include('[frame 0] trace:')
   })
 
+  it('prints the source file and line beside the block', () => {
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [{
+        frameIndex: 0,
+        locId: 3,
+        functionName: 'calc',
+        blockName: 'block',
+        instructionOffset: 0,
+        file: '/tmp/src/calc.c',
+        line: 11,
+        column: 3,
+        manaUsed: 4,
+      }],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('  trace: fn=calc block=block calc.c:11')
+    const json = JSON.parse(formatReportJson(report)) as {
+      trace: { file: string, line: number, column: number, text: string }[]
+    }
+    expect(json.trace[0]).to.include({ file: '/tmp/src/calc.c', line: 11, column: 3 })
+    expect(json.trace[0]!.text).to.equal('trace: fn=calc block=block calc.c:11')
+  })
+
   it('omits startup traces and counts them once', () => {
     const report = input({
       frames: [frame('process_data_event', 'stimulus')],

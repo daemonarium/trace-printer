@@ -40,6 +40,9 @@ function joinTrace(log: TraceLogEntry[], map: TraceLocMap | undefined): TraceRep
       functionName: loc?.functionName ?? '',
       blockName: loc?.blockName ?? '',
       instructionOffset: loc?.instructionOffset ?? 0,
+      file: loc?.file ?? '',
+      line: loc?.line ?? 0,
+      column: loc?.column ?? 0,
       manaUsed: item.manaUsed,
     }
   })
