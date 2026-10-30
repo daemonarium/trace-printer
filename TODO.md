@@ -1,0 +1,170 @@
+# trace-printer — TODO
+
+Checklist for the trace-printer track. Spec: [`PRD.md`](./PRD.md).
+
+Mark items `[x]` only when the **done** criterion is met.
+
+---
+
+## 0. Bootstrap
+
+- [x] `PRD.md` exists in `daemonarium/debug/trace-printer/`
+- [x] `TODO.md` exists with phased checkboxes
+- [x] `README.md` exists with a checkable step list and links
+
+**Done when:** all three docs are in `trace-printer/` and cross-linked.
+
+---
+
+## 0.5 Shared replay package
+
+- [x] `src/replay/` moved to `@daemonarium/replay` (`daemonarium/debug/replay/`)
+- [x] module-debugger keeps shims (`index.ts`, `browser.ts`, `sessionFiles.ts`)
+- [x] `loadWaosrecTypeRegistry` and `recordingHash` stay in module-debugger
+- [x] module-debugger unit tests import `@daemonarium/replay` and pass
+
+**Done when:** `npm test` in `module-debugger/ts-test` passes against the package.
+
+---
+
+## 1. Experiment 1 — CLI baseline (Phase 0)
+
+- [x] Node script that loads a `.waosrec` via `loadWaosrec` and a session dir
+  via `loadSessionDir`
+- [x] Runs `ReplayRuntime.create` + `run()` headless (no `breakBeforeSocketData`)
+- [x] On `ReplayError`, prints: dump header (pid, status, snap, mana, sizes),
+  ordered frame timeline (index, class, `typeName`, socket, payload length),
+  and the failure message
+- [x] On success, prints the full timeline + expect match count
+- [x] `ts-test` covers clean (exit 0), Copy OUT mismatch (exit 2), and a
+  `process_error_event` stop (exit 3). Live e2e (`npm run test:stack`) also
+  drives `dbg_echo`, a corrupted expect, and `dbg_fail`. It skips until the
+  wasm stack under `module-debugger/extern` and `recorder-cpp/build` exists.
+  `dbg_fail` exits 2: the kernel swallows the trap in `handleData`, so the
+  dump has no `process_error_event`, and replay is what raises it.
+
+**Done when:** running the CLI on a failing fixture prints a readable
+timeline + failure that an AI can use as context.
+
+---
+
+## 2. Configurable gas import name in wasm-determinism
+
+- [x] `wasm-determinism` accepts the gas import module and field as CLI flags
+  / a `GasImport` argument (default stays `env` / `wad__useGas`)
+- [x] When processing for the waos kernel, the import is `waos.waos_use_mana`
+- [x] `ctest` (`wasmDeterminismTests`) passes, including the default-name
+  cases and `sample_if.wasm`
+- [ ] Trace injector (later phases) takes the same `GasImport` pair for its
+  own import names
+
+**Done when:** `wasmDeterminism --use-gas --gas-module=waos --gas-import=waos_use_mana`
+produces a module that links against the production kernel host, and
+`ctest` reports `wasmDeterminismTests` passed.
+
+---
+
+## 3. Experiment 2 — DWARF survival
+
+- [x] Pick a `-g`-built fixture wasm
+- [x] `llvm-dwarfdump` the original, save line table
+- [x] Run `wasmDeterminism --use-gas` on it
+- [x] `llvm-dwarfdump` the output, compare line table
+- [x] Document whether DWARF survives, and if not, what the side-table
+  approach would cost
+
+**Done when:** a written decision in `PRD.md` §6 says Phase 2 maps via
+surviving DWARF or via a side-table.
+
+---
+
+## 4. Experiment 3 — Void-import tracer is deterministic
+
+- [ ] Minimal `TraceInjector` in `wasm-determinism` modeled on
+  `UseGasInjector`, inserts `call $wad__trace(i32 locId)` at block starts
+- [ ] Emits a location map `locId → (function, block, instruction offset)`
+  alongside the instrumented module
+- [ ] CLI replay host extends `ReplayHost` with the `wad__trace` import that
+  appends `(locId, manaUsed)` to an in-memory log
+- [ ] Replay a fixture with the instrumented module, assert OUT bytes match
+  the recording's expects
+- [ ] Print the trace interleaved with the event timeline
+
+**Done when:** a fixture replays with identical OUT bytes and the printed
+trace shows function / block entries in the right order.
+
+---
+
+## 5. Experiment 4 — Local value capture
+
+- [ ] Extend `TraceInjector` to insert `local.get` + a value import after
+  every `local.set` / `local.tee`
+- [ ] Typed value imports for i32 / i64 / f32 / f64 (or a single packed
+  import)
+- [ ] Assert determinism on fixtures (OUT bytes unchanged)
+- [ ] Measure module size growth and trace event count for a typical session
+
+**Done when:** local values are printed at trace points and determinism still
+holds; volume numbers are recorded for experiment 5.
+
+---
+
+## 6. Experiment 5 — Trace volume
+
+- [ ] From experiments 4-5, count trace events for a typical pre-failure
+  session
+- [ ] Decide per-instruction vs per-basic-block vs per-source-line default
+- [ ] If too large, implement a failure-windowed trace (N frames before the
+  error) or a single-function trace (the function that threw)
+
+**Done when:** a sampling / windowing strategy is chosen and noted in
+`PRD.md` §4.4.
+
+---
+
+## 7. Phase 1 — Function / position trace
+
+- [ ] `TraceInjector` produces a stable `locId` per function / basic block
+- [ ] CLI host collects the trace log
+- [ ] Printer interleaves the trace with the Layer A event timeline
+- [ ] Determinism asserted on all fixtures
+- [ ] Documented in `README.md` with a usage example
+
+**Done when:** `trace-printer <recording>` prints a combined
+event + function-trace report for a failing recording.
+
+---
+
+## 8. Phase 2 — DWARF line mapping
+
+- [ ] Resolve `locId` to `file:line` using the decision from experiment 2
+- [ ] Printer shows source lines instead of / alongside block ids
+- [ ] Falls back to block ids when DWARF is absent (release builds)
+
+**Done when:** a debug-built fixture prints source-line-annotated trace, and
+a release-built fixture falls back to function / block ids.
+
+---
+
+## 9. Phase 3 — Variable values
+
+- [ ] Decide injection + DWARF local mapping vs C++ interpreter / stepper
+  (deferred until Phase 2 is done)
+- [ ] If injection: source-named local values printed at trace points
+- [ ] If interpreter: design separate doc before implementation
+
+**Done when:** at least source-named local values are printable at trace
+points, or a follow-up design doc exists for the interpreter approach.
+
+---
+
+## 10. Polish
+
+- [ ] `README.md` usage section with examples for both layers
+- [ ] Exit codes: 0 on clean replay, non-zero on replay error
+- [ ] `--trace` / `--no-trace` flag to toggle Layer B
+- [ ] `--trace-window N` flag for failure-windowed trace
+- [ ] Tests under `trace-printer/ts-test/` covering baseline + Phase 1
+
+**Done when:** the CLI is usable from the repo root with documented flags and
+has passing tests.

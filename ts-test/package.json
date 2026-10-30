@@ -1,0 +1,26 @@
+{
+  "name": "trace-printer-tests",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mocha tests for the trace-printer CLI",
+  "type": "module",
+  "scripts": {
+    "test": "tsx ../../../../node_modules/mocha/bin/mocha.js --timeout 30000 --ignore 'src/cli.e2e.test.ts' 'src/**/*.test.ts'",
+    "test:stack": "tsx ../../../../node_modules/mocha/bin/mocha.js --timeout 300000 src/cli.e2e.test.ts"
+  },
+  "dependencies": {
+    "@daemonarium/fs": "0.1.0",
+    "@daemonarium/kernel": "0.1.0",
+    "@daemonarium/replay": "0.1.0",
+    "@daemonarium/rpc": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/chai": "^4.3.11",
+    "@types/mocha": "^10.0.0",
+    "@types/node": "^22.18.11",
+    "chai": "^4.3.10",
+    "mocha": "^10.2.0",
+    "tsx": "^4.7.0",
+    "typescript": "~5.9.0"
+  }
+}
