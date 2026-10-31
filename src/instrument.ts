@@ -13,7 +13,13 @@ export function wasmDeterminismBin(): string {
  * Run wasmDeterminism on the module bytes. The loc map comes back inside the
  * waos_trace_loc custom section; nothing is written to disk.
  */
-export function instrumentTrace(code: Uint8Array, lineDense = false): Uint8Array {
+export function instrumentTrace(
+  code: Uint8Array,
+  lineDense = false,
+  captureLocals = false,
+  captureGlobals = false,
+  captureStores = false
+): Uint8Array {
   const binary = wasmDeterminismBin()
   if (!existsSync(binary)) {
     throw new Error(`wasmDeterminism is not built: ${binary}`)
@@ -29,6 +35,9 @@ export function instrumentTrace(code: Uint8Array, lineDense = false): Uint8Array
     '--trace-import=waos_trace',
   ]
   if (lineDense) args.push('--trace-lines')
+  if (captureLocals) args.push('--trace-locals', '--trace-local-import=waos_trace_local')
+  if (captureGlobals) args.push('--trace-globals', '--trace-global-import=waos_trace_global')
+  if (captureStores) args.push('--trace-stores', '--trace-store-import=waos_trace_store')
   const result = spawnSync(binary, args, {
     input: Buffer.from(code),
     maxBuffer: 64 * 1024 * 1024,

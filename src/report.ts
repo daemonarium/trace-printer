@@ -10,6 +10,7 @@ import type {
   RecordingDump,
   ReplayState,
 } from '@daemonarium/replay'
+import { typeByteSize, type DwarfInfo, type DwarfType, type DwarfVar } from './dwarfReader.js'
 import { SourceIndex, sourceCodeLine, sourceWidth } from './sourceLines.js'
 import { isSelectedFrame, type ResolvedTraceFrames } from './traceSelection.js'
 
@@ -27,6 +28,49 @@ export interface TraceReportEntry {
   line: number
   column: number
   manaUsed: number
+  /** Raw local stores that belong to this trace point, in execution order. */
+  locals?: TraceLocalPrint[]
+  /** Raw global stores that belong to this trace point, in execution order. */
+  globals?: TraceGlobalPrint[]
+  /** Memory variables read at this trace point. */
+  memory?: TraceMemoryPrint[]
+  /** Stores executed at this trace point, after the line's snapshot. */
+  stores?: TraceStorePrint[]
+}
+
+export interface TraceLocalPrint {
+  localIndex: number
+  /** 0 i32, 1 i64, 2 f32, 3 f64. Absent when the static table has no row. */
+  wasmType?: number
+  bits: bigint
+}
+
+export interface TraceGlobalPrint {
+  globalIndex: number
+  /** 0 i32, 1 i64, 2 f32, 3 f64. Absent when the static table has no row. */
+  wasmType?: number
+  bits: bigint
+}
+
+export interface TraceMemoryPrint {
+  offset: number
+  bytes: Uint8Array
+  follow?: Uint8Array
+}
+
+/** One store attributed to the trace line that executed it. */
+export interface TraceStorePrint {
+  name: string
+  fieldPath: string[]
+  value: string
+}
+
+export interface VariablePrint {
+  name: string
+  type: string
+  value: string
+  /** Structured form used to diff struct fields. Omitted from JSON. */
+  node?: ValueNode
 }
 
 export interface ReportInput {
@@ -35,10 +79,14 @@ export interface ReportInput {
   state: Pick<ReplayState, 'index' | 'expectMatches' | 'stopped' | 'lastError'>
   error?: { message: string }
   trace?: TraceReportEntry[]
+  /** Present when the original module had DWARF. Names memory and local variables. */
+  dwarf?: DwarfInfo
   /** Resolved print set. Omitted or 'default' keeps every frameIndex >= 0. */
   traceFrames?: ResolvedTraceFrames
   /** Present when an explicit selector replaced the default. */
   traceSelectionLabel?: string
+  /** Stores print on the line that wrote them. A value that is only read prints once. */
+  traceChanged?: boolean
 }
 
 export function classifyOutcome(input: ReportInput): ReplayOutcome {
@@ -173,10 +221,390 @@ function sourceSuffix(entry: TraceReportEntry): string {
   return ` ${base}:${entry.line}`
 }
 
+const WASM_I32 = 0
+const WASM_I64 = 1
+const WASM_F32 = 2
+const WASM_F64 = 3
+
+function signed32(bits: bigint): string {
+  const value = Number(bits & 0xffffffffn)
+  return String(value > 0x7fffffff ? value - 0x100000000 : value)
+}
+
+function signed64(bits: bigint): string {
+  const value = bits & ((1n << 64n) - 1n)
+  const signed = value >= (1n << 63n) ? value - (1n << 64n) : value
+  return signed.toString()
+}
+
+function float32(bits: bigint): string {
+  const view = new DataView(new ArrayBuffer(4))
+  view.setUint32(0, Number(bits & 0xffffffffn), true)
+  return String(view.getFloat32(0, true))
+}
+
+function float64(bits: bigint): string {
+  const view = new DataView(new ArrayBuffer(8))
+  view.setBigUint64(0, bits & ((1n << 64n) - 1n), true)
+  return String(view.getFloat64(0, true))
+}
+
+export function formatLocalValue(local: TraceLocalPrint): string {
+  const index = `local ${local.localIndex} = `
+  if (local.wasmType === WASM_I32) return `${index}i32 ${signed32(local.bits)}`
+  if (local.wasmType === WASM_I64) return `${index}i64 ${signed64(local.bits)}`
+  if (local.wasmType === WASM_F32) return `${index}f32 ${float32(local.bits)}`
+  if (local.wasmType === WASM_F64) return `${index}f64 ${float64(local.bits)}`
+  return `${index}i64 ${signed64(local.bits)}`
+}
+
 export function traceLine(entry: TraceReportEntry): string {
   const fn = entry.functionName.length > 0 ? entry.functionName : '?'
   const block = entry.blockName.length > 0 ? entry.blockName : `#${entry.instructionOffset}`
   return `trace: fn=${fn} block=${block}${sourceSuffix(entry)}`
+}
+
+const DW_ATE_BOOLEAN = 0x02
+const DW_ATE_FLOAT = 0x04
+const DW_ATE_SIGNED = 0x05
+const DW_ATE_SIGNED_CHAR = 0x06
+const DW_ATE_UNSIGNED = 0x07
+const DW_ATE_UNSIGNED_CHAR = 0x08
+const VALUE_DEPTH = 3
+
+function readU32Bytes(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  return view.getUint32(0, true)
+}
+
+function readSignedBytes(bytes: Uint8Array, size: number): bigint {
+  const width = Math.max(1, Math.min(size, 8, bytes.length))
+  let value = 0n
+  for (let i = 0; i < width; i++) value |= BigInt(bytes[i] ?? 0) << BigInt(i * 8)
+  const bits = BigInt(width * 8)
+  const sign = 1n << (bits - 1n)
+  if ((value & sign) !== 0n) value -= 1n << bits
+  return value
+}
+
+function readUnsignedBytes(bytes: Uint8Array, size: number): bigint {
+  const width = Math.max(1, Math.min(size, 8, bytes.length))
+  let value = 0n
+  for (let i = 0; i < width; i++) value |= BigInt(bytes[i] ?? 0) << BigInt(i * 8)
+  return value
+}
+
+function readFloatBytes(bytes: Uint8Array): string {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (bytes.length >= 8) return String(view.getFloat64(0, true))
+  if (bytes.length >= 4) return String(view.getFloat32(0, true))
+  return '0'
+}
+
+function bitsToBytes(bits: bigint, size: number): Uint8Array {
+  const width = Math.max(1, Math.min(size || 4, 8))
+  const bytes = new Uint8Array(width)
+  let value = bits & ((1n << 64n) - 1n)
+  for (let i = 0; i < width; i++) {
+    bytes[i] = Number(value & 0xffn)
+    value >>= 8n
+  }
+  return bytes
+}
+
+function unwrapType(info: DwarfInfo, typeRef: number, seen = new Set<number>()): DwarfType | undefined {
+  if (seen.has(typeRef)) return undefined
+  seen.add(typeRef)
+  const type = info.types.get(typeRef)
+  if (!type) return undefined
+  if (type.kind === 'typedef') return unwrapType(info, type.type, seen)
+  return type
+}
+
+export function typeLabel(info: DwarfInfo, typeRef: number, seen = new Set<number>()): string {
+  const type = unwrapType(info, typeRef, seen)
+  if (!type) return '?'
+  if (type.kind === 'base') return type.name || 'int'
+  if (type.kind === 'pointer') return `${typeLabel(info, type.type, seen)}*`
+  if (type.kind === 'struct') return type.name || 'struct'
+  if (type.kind === 'array') return `${typeLabel(info, type.element, seen)}[${type.count}]`
+  return '?'
+}
+
+export type ValueNode =
+  | { kind: 'scalar'; text: string }
+  | { kind: 'struct'; fields: { name: string; node: ValueNode }[] }
+  | { kind: 'array'; items: ValueNode[] }
+
+function formatNode(node: ValueNode): string {
+  if (node.kind === 'scalar') return node.text
+  if (node.kind === 'struct') {
+    const parts = node.fields.map((field) => `${field.name}: ${formatNode(field.node)}`)
+    return `{ ${parts.join(', ')} }`
+  }
+  return `[${node.items.map(formatNode).join(', ')}]`
+}
+
+function renderNode(
+  info: DwarfInfo,
+  typeRef: number,
+  bytes: Uint8Array,
+  follow: Uint8Array | undefined,
+  depth: number
+): ValueNode {
+  const type = unwrapType(info, typeRef)
+  if (!type) return { kind: 'scalar', text: readSignedBytes(bytes, bytes.length).toString() }
+  if (type.kind === 'base') {
+    if (type.encoding === DW_ATE_FLOAT) return { kind: 'scalar', text: readFloatBytes(bytes) }
+    if (type.encoding === DW_ATE_BOOLEAN) return { kind: 'scalar', text: (bytes[0] ?? 0) === 0 ? '0' : '1' }
+    const unsigned = type.encoding === DW_ATE_UNSIGNED || type.encoding === DW_ATE_UNSIGNED_CHAR
+    const signed = type.encoding === DW_ATE_SIGNED || type.encoding === DW_ATE_SIGNED_CHAR || !unsigned
+    const size = type.byteSize || bytes.length
+    const text = (signed ? readSignedBytes(bytes, size) : readUnsignedBytes(bytes, size)).toString()
+    return { kind: 'scalar', text }
+  }
+  if (type.kind === 'pointer') {
+    const addr = bytes.length >= 4 ? readU32Bytes(bytes) : 0
+    if (depth <= 0 || !follow || follow.length === 0) return { kind: 'scalar', text: `0x${addr.toString(16)}` }
+    return renderNode(info, type.type, follow, undefined, depth - 1)
+  }
+  if (type.kind === 'struct') {
+    if (depth <= 0) return { kind: 'scalar', text: '{...}' }
+    const fields = type.members.map((member) => {
+      const size = typeByteSize(info, member.type)
+      const slice = bytes.subarray(member.offset, member.offset + Math.max(size, 0))
+      return { name: member.name, node: renderNode(info, member.type, slice, undefined, depth - 1) }
+    })
+    return { kind: 'struct', fields }
+  }
+  if (type.kind === 'array') {
+    if (depth <= 0) return { kind: 'scalar', text: '[...]' }
+    const elementSize = typeByteSize(info, type.element)
+    const shown = Math.min(type.count, 16)
+    const items: ValueNode[] = []
+    for (let index = 0; index < shown; index++) {
+      const slice = bytes.subarray(index * elementSize, (index + 1) * elementSize)
+      items.push(renderNode(info, type.element, slice, undefined, depth - 1))
+    }
+    if (type.count > shown) items.push({ kind: 'scalar', text: '...' })
+    return { kind: 'array', items }
+  }
+  return { kind: 'scalar', text: readSignedBytes(bytes, bytes.length).toString() }
+}
+
+export function renderStoredBits(
+  info: DwarfInfo,
+  typeRef: number,
+  bits: bigint,
+  size: number,
+  follow?: Uint8Array
+): string {
+  const width = Math.max(1, Math.min(size || 4, 8))
+  const bytes = new Uint8Array(width)
+  let value = bits & ((1n << 64n) - 1n)
+  for (let i = 0; i < width; i++) {
+    bytes[i] = Number(value & 0xffn)
+    value >>= 8n
+  }
+  return renderValue(info, typeRef, bytes, follow, VALUE_DEPTH)
+}
+
+export function renderValue(
+  info: DwarfInfo,
+  typeRef: number,
+  bytes: Uint8Array,
+  follow: Uint8Array | undefined,
+  depth: number
+): string {
+  return formatNode(renderNode(info, typeRef, bytes, follow, depth))
+}
+
+function namedVariables(info: DwarfInfo, entry: TraceReportEntry): VariablePrint[] {
+  const sub = info.subs.get(entry.functionName)
+  if (!sub || sub.vars.length === 0) return []
+  const prints: VariablePrint[] = []
+  const push = (variable: DwarfVar, bytes: Uint8Array, follow?: Uint8Array) => {
+    const node = renderNode(info, variable.type, bytes, follow, VALUE_DEPTH)
+    prints.push({
+      name: variable.name,
+      type: typeLabel(info, variable.type),
+      value: formatNode(node),
+      node,
+    })
+  }
+  for (const variable of sub.vars) {
+    if (variable.loc.kind === 'fbreg') {
+      for (const read of entry.memory ?? []) {
+        if (read.offset === variable.loc.offset) push(variable, read.bytes, read.follow)
+      }
+    } else if (variable.loc.kind === 'local') {
+      const size = typeByteSize(info, variable.type) || 4
+      for (const local of entry.locals ?? []) {
+        if (local.localIndex === variable.loc.index) push(variable, bitsToBytes(local.bits, size))
+      }
+    } else if (variable.loc.kind === 'global') {
+      const size = typeByteSize(info, variable.type) || 8
+      const matches = (entry.globals ?? []).filter((global) => global.globalIndex === variable.loc.index)
+      const last = matches[matches.length - 1]
+      if (last) push(variable, bitsToBytes(last.bits, size))
+    }
+  }
+  return prints
+}
+
+function fallbackVariables(entry: TraceReportEntry): VariablePrint[] {
+  const prints: VariablePrint[] = []
+  for (const local of entry.locals ?? []) {
+    const text = formatLocalValue(local)
+    const value = text.slice(text.lastIndexOf(' ') + 1)
+    const type = text.includes(' i32 ') ? 'i32' : text.includes(' i64 ') ? 'i64' : text.includes(' f32 ') ? 'f32' : text.includes(' f64 ') ? 'f64' : 'i64'
+    prints.push({ name: `local ${local.localIndex}`, type, value })
+  }
+  for (const global of entry.globals ?? []) {
+    const text = formatGlobalValue(global)
+    const value = text.slice(text.lastIndexOf(' ') + 1)
+    const type = text.includes(' i32 ') ? 'i32' : text.includes(' i64 ') ? 'i64' : text.includes(' f32 ') ? 'f32' : text.includes(' f64 ') ? 'f64' : 'i64'
+    prints.push({ name: `global ${global.globalIndex}`, type, value })
+  }
+  return prints
+}
+
+export function variablePrints(entry: TraceReportEntry, dwarf: DwarfInfo | undefined): VariablePrint[] {
+  const sub = dwarf?.subs.get(entry.functionName)
+  if (sub && sub.vars.length > 0) return namedVariables(dwarf!, entry)
+  return fallbackVariables(entry)
+}
+
+function storePath(store: TraceStorePrint): string {
+  let name = store.name
+  for (const part of store.fieldPath) name += part.startsWith('[') ? part : `.${part}`
+  return name
+}
+
+function storePrints(entry: TraceReportEntry): VariablePrint[] {
+  const latest = new Map<string, TraceStorePrint>()
+  for (const store of entry.stores ?? []) {
+    latest.set(`${store.name}\0${store.fieldPath.join('\0')}`, store)
+  }
+  return [...latest.values()].map((store) => ({
+    name: storePath(store),
+    type: '',
+    value: store.value,
+  }))
+}
+
+interface CallFrame {
+  functionName: string
+  entryLocId: number
+  opened: boolean
+  seen: Set<string>
+}
+
+interface CallStack {
+  frameIndex: number
+  frames: CallFrame[]
+}
+
+function activeCall(stack: CallStack, entry: TraceReportEntry): CallFrame {
+  if (stack.frameIndex !== entry.frameIndex) {
+    stack.frameIndex = entry.frameIndex
+    stack.frames = []
+  }
+  const frames = stack.frames
+  while (frames.length > 1 && frames[frames.length - 1]!.functionName !== entry.functionName) {
+    const ancestor = frames.slice(0, -1).some((frame) => frame.functionName === entry.functionName)
+    if (!ancestor) break
+    frames.pop()
+  }
+  const top = frames[frames.length - 1]
+  const reentry = top !== undefined
+    && top.functionName === entry.functionName
+    && top.opened
+    && entry.locId === top.entryLocId
+  if (!top || top.functionName !== entry.functionName || reentry) {
+    const frame: CallFrame = {
+      functionName: entry.functionName,
+      entryLocId: entry.locId,
+      opened: false,
+      seen: new Set(),
+    }
+    frames.push(frame)
+    return frame
+  }
+  return top
+}
+
+function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack: CallStack): VariablePrint[] {
+  const frame = activeCall(stack, entry)
+  const writes = storePrints(entry)
+  const written = new Set((entry.stores ?? []).map((store) => store.name))
+  for (const name of written) frame.seen.add(name)
+  const shown = [...writes]
+  for (const variable of vars) {
+    if (frame.seen.has(variable.name)) continue
+    shown.push(variable)
+    frame.seen.add(variable.name)
+  }
+  frame.opened = true
+  return shown
+}
+
+function assignment(variable: VariablePrint): string {
+  // Raw wasm slots keep the type. A DWARF name already says what the value is.
+  if (variable.name.startsWith('local ') || variable.name.startsWith('global ')) {
+    return `${variable.name} = ${variable.type} ${variable.value}`
+  }
+  return `${variable.name} = ${variable.value}`
+}
+
+// A short list sits to the right of the code. A long one keeps its own lines.
+const INLINE_LIMIT = 8
+const INLINE_CHARS = 120
+
+function inlineText(vars: VariablePrint[]): string | undefined {
+  if (vars.length === 0 || vars.length > INLINE_LIMIT) return undefined
+  const text = vars.map(assignment).join(', ')
+  if (text.length > INLINE_CHARS) return undefined
+  return text
+}
+
+interface TracePiece {
+  kind: 'note' | 'trace'
+  text: string
+  vars: VariablePrint[]
+}
+
+function writePieces(lines: string[], pieces: TracePiece[]) {
+  let column = 0
+  for (const piece of pieces) {
+    if (piece.kind === 'trace' && inlineText(piece.vars) !== undefined) {
+      column = Math.max(column, piece.text.length)
+    }
+  }
+  for (const piece of pieces) {
+    if (piece.kind === 'note') {
+      lines.push(piece.text)
+      continue
+    }
+    const suffix = inlineText(piece.vars)
+    if (suffix === undefined) {
+      lines.push(piece.text)
+      const indent = piece.text.match(/^ */)?.[0] ?? ''
+      for (const variable of piece.vars) lines.push(`${indent}  ${assignment(variable)}`)
+      continue
+    }
+    const gap = column - piece.text.length + 2
+    lines.push(`${piece.text}${' '.repeat(gap)}${suffix}`)
+  }
+}
+
+export function formatGlobalValue(global: TraceGlobalPrint): string {
+  const index = `global ${global.globalIndex} = `
+  if (global.wasmType === WASM_I32) return `${index}i32 ${signed32(global.bits)}`
+  if (global.wasmType === WASM_I64) return `${index}i64 ${signed64(global.bits)}`
+  if (global.wasmType === WASM_F32) return `${index}f32 ${float32(global.bits)}`
+  if (global.wasmType === WASM_F64) return `${index}f64 ${float64(global.bits)}`
+  return `${index}i64 ${signed64(global.bits)}`
 }
 
 function printedTrace(entries: TraceReportEntry[], frames: ResolvedTraceFrames | undefined): TraceReportEntry[] {
@@ -186,6 +614,7 @@ function printedTrace(entries: TraceReportEntry[], frames: ResolvedTraceFrames |
 interface RenderedTrace {
   timeline: string[]
   textFor: (entry: TraceReportEntry) => string
+  variablesFor: (entry: TraceReportEntry) => VariablePrint[]
 }
 
 function renderTrace(input: ReportInput): RenderedTrace {
@@ -195,40 +624,54 @@ function renderTrace(input: ReportInput): RenderedTrace {
     return sources.lookup(entry.file, entry.line) ? [entry.line] : []
   }))
   const texts = new Map<TraceReportEntry, string>()
+  const variables = new Map<TraceReportEntry, VariablePrint[]>()
   const lines: string[] = []
   const run = { absolute: undefined as string | undefined }
+  const calls: CallStack = { frameIndex: Number.NaN, frames: [] }
+  let pieces: TracePiece[] = []
+
+  const flush = () => {
+    writePieces(lines, pieces)
+    pieces = []
+  }
 
   const emit = (entry: TraceReportEntry, indent: string) => {
+    const vars = variablePrints(entry, input.dwarf)
+    variables.set(entry, vars)
+    const shown = input.traceChanged ? changedFromStores(entry, vars, calls) : vars
     const hit = sources.lookup(entry.file, entry.line)
     if (!hit) {
       run.absolute = undefined
       const text = traceLine(entry)
       texts.set(entry, text)
-      lines.push(`${indent}${text}`)
+      pieces.push({ kind: 'trace', text: `${indent}${text}`, vars: shown })
       return
     }
     if (run.absolute !== hit.absolute) {
-      lines.push(`${indent}source: ${hit.relative}`)
+      pieces.push({ kind: 'note', text: `${indent}source: ${hit.relative}`, vars: [] })
       run.absolute = hit.absolute
     }
     const text = sourceCodeLine(entry.line, hit.text, width)
     texts.set(entry, text)
-    lines.push(`${indent}${text}`)
+    pieces.push({ kind: 'trace', text: `${indent}${text}`, vars: shown })
   }
 
   for (const entry of printed) {
     if (entry.frameIndex < 0) emit(entry, '')
   }
+  flush()
   input.frames.forEach((frame, index) => {
     run.absolute = undefined
     lines.push(frameLine(index, frame))
     for (const entry of printed) {
       if (entry.frameIndex === index) emit(entry, '  ')
     }
+    flush()
   })
   return {
     timeline: lines,
     textFor: (entry) => texts.get(entry) ?? traceLine(entry),
+    variablesFor: (entry) => variables.get(entry) ?? variablePrints(entry, input.dwarf),
   }
 }
 
@@ -317,6 +760,28 @@ export function formatReportJson(input: ReportInput): string {
       column: entry.column ?? 0,
       manaUsed: entry.manaUsed,
       text: rendered.textFor(entry),
+      locals: (entry.locals ?? []).map((local) => ({
+        index: local.localIndex,
+        type: local.wasmType ?? null,
+        bits: (local.bits & ((1n << 64n) - 1n)).toString(),
+        text: formatLocalValue(local),
+      })),
+      globals: (entry.globals ?? []).map((global) => ({
+        index: global.globalIndex,
+        type: global.wasmType ?? null,
+        bits: (global.bits & ((1n << 64n) - 1n)).toString(),
+        text: formatGlobalValue(global),
+      })),
+      variables: rendered.variablesFor(entry).map((variable) => ({
+        name: variable.name,
+        type: variable.type,
+        value: variable.value,
+      })),
+      stores: (entry.stores ?? []).map((store) => ({
+        name: store.name,
+        fieldPath: store.fieldPath,
+        value: store.value,
+      })),
     })) : null,
   }
   return JSON.stringify(body, null, 2) + '\n'

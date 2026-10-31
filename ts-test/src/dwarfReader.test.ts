@@ -1,0 +1,102 @@
+import { expect } from 'chai'
+import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { memoryPlanFor, readDwarf, typeByteSize } from '../../src/dwarfReader.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const STACK_ROOT = join(__dirname, '../../../../..')
+const TOOL = join(STACK_ROOT, 'daemonarium/reflection-toolchain/sysroot/usr/local/bin')
+const CLANG = join(TOOL, 'clang')
+const WASM_LD = join(TOOL, 'wasm-ld')
+const FIXTURES = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures')
+
+async function compile(source: string, exports: string[]): Promise<Uint8Array> {
+  const dir = await mkdtemp(join(tmpdir(), 'dwarf-reader-'))
+  try {
+    const object = join(dir, 'unit.o')
+    const wasm = join(dir, 'unit.wasm')
+    const compiled = spawnSync(CLANG, [
+      '--target=wasm32', '-g', '-O0', '-c', '-ffreestanding', '-fno-builtin', '-nostdlib',
+      '-o', object, source,
+    ])
+    expect(compiled.status, compiled.stderr?.toString()).to.equal(0)
+    const linked = spawnSync(WASM_LD, [
+      '--no-entry', '--allow-undefined',
+      ...exports.map((name) => `--export=${name}`),
+      '-o', wasm, object,
+    ])
+    expect(linked.status, linked.stderr?.toString()).to.equal(0)
+    return new Uint8Array(await readFile(wasm))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+describe('dwarf reader', function () {
+  it('reads calc locals as fbreg slots off wasm local 1', async function () {
+    if (!existsSync(CLANG) || !existsSync(WASM_LD)) {
+      this.skip()
+      return
+    }
+    const info = readDwarf(await compile(join(FIXTURES, 'calc.c'), ['calc']))
+    expect(info).to.be.ok
+    const calc = info!.subs.get('calc')
+    expect(calc?.frameBase).to.deep.equal({ kind: 'local', index: 1 })
+    const vars = new Map((calc?.vars ?? []).map((variable) => [variable.name, variable]))
+    expect(vars.get('n')?.loc).to.deep.equal({ kind: 'fbreg', offset: 12 })
+    expect(vars.get('acc')?.loc).to.deep.equal({ kind: 'fbreg', offset: 8 })
+    expect(vars.get('i')?.loc).to.deep.equal({ kind: 'fbreg', offset: 4 })
+    const intType = info!.types.get(vars.get('n')!.type)
+    expect(intType).to.include({ kind: 'base', name: 'int', byteSize: 4 })
+    const plan = memoryPlanFor(info!, [{ locId: 3, functionName: 'calc' }, { locId: 4, functionName: 'other' }])
+    expect(plan.get(3)?.frameBaseLocal).to.equal(1)
+    expect(plan.get(3)?.vars.map((variable) => variable.offset).sort((a, b) => a - b)).to.deep.equal([4, 8, 12])
+    expect(plan.get(4)).to.equal(undefined)
+  })
+
+  it('reads a pointer to a struct', async function () {
+    if (!existsSync(CLANG) || !existsSync(WASM_LD)) {
+      this.skip()
+      return
+    }
+    const info = readDwarf(await compile(join(FIXTURES, 'struct.c'), ['read', 'demo']))
+    expect(info).to.be.ok
+    const read = info!.subs.get('read')
+    const demo = info!.subs.get('demo')
+    expect(read?.frameBase).to.deep.equal({ kind: 'local', index: 1 })
+    expect(demo?.frameBase).to.deep.equal({ kind: 'local', index: 0 })
+    const pointer = info!.types.get(read!.vars[0]!.type)
+    expect(pointer?.kind).to.equal('pointer')
+    if (pointer?.kind !== 'pointer') return
+    const point = info!.types.get(pointer.type)
+    expect(point).to.include({ kind: 'struct', name: 'Point', byteSize: 8 })
+    if (point?.kind !== 'struct') return
+    expect(point.members.map((member) => [member.name, member.offset])).to.deep.equal([['x', 0], ['y', 4]])
+    expect(typeByteSize(info!, read!.vars[0]!.type)).to.equal(4)
+    const byValue = demo!.vars.find((variable) => variable.name === 'p')
+    expect(byValue?.loc).to.deep.equal({ kind: 'fbreg', offset: 8 })
+    expect(typeByteSize(info!, byValue!.type)).to.equal(8)
+  })
+
+  it('reads an array count and element size', async function () {
+    if (!existsSync(CLANG) || !existsSync(WASM_LD)) {
+      this.skip()
+      return
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'dwarf-array-'))
+    try {
+      const source = join(dir, 'arr.c')
+      await writeFile(source, 'int sum(void) { int a[3]; a[0] = 1; return a[0]; }\n')
+      const info = readDwarf(await compile(source, ['sum']))
+      const sum = info?.subs.get('sum')
+      const array = info?.types.get(sum!.vars[0]!.type)
+      expect(array).to.include({ kind: 'array', count: 3, byteSize: 12 })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})

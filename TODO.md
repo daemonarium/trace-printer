@@ -97,15 +97,17 @@ trace shows function / block entries in the right order.
 
 ## 5. Experiment 4 — Local value capture
 
-- [ ] Extend `TraceInjector` to insert `local.get` + a value import after
-  every `local.set` / `local.tee`
-- [ ] Typed value imports for i32 / i64 / f32 / f64 (or a single packed
-  import)
-- [ ] Assert determinism on fixtures (OUT bytes unchanged)
-- [ ] Measure module size growth and trace event count for a typical session
+- [x] Packed `call $wad__traceLocal(locId, index, bits)` after `local.set` /
+  `local.tee`, and one snapshot per parameter at function entry. A catch
+  `pop` stays the first instruction
+- [x] Static `waos_trace_locals` section: function, wasm index, type
+  (i32 / i64 / f32 / f64). The runtime log is separate from `traceLog`
+- [x] `--trace-locals` prints `local N = type value` under the trace point.
+  `dbg_echo` exits 0 and `dbg_fail` exits 2. `traceLog` length is unchanged
+- [x] Volume is in `PRD.md` §4.4. `calc(4)` records local 0 as i32 4
 
 **Done when:** local values are printed at trace points and determinism still
-holds; volume numbers are recorded for experiment 5.
+holds; volume numbers are recorded.
 
 ---
 
@@ -170,13 +172,29 @@ a release-built fixture falls back to function / block ids.
 
 ## 9. Phase 3 — Variable values
 
-- [ ] Decide injection + DWARF local mapping vs C++ interpreter / stepper
-  (deferred until Phase 2 is done)
-- [ ] If injection: source-named local values printed at trace points
-- [ ] If interpreter: design separate doc before implementation
+- [x] Decide the display path (`PRD.md` Phase 3). Capture is raw scalar
+  injection. Display is a type-driven memory walker (B). A mature DWARF
+  reader (D: LLVM, libdw, or gimli) can replace the hand-rolled DIE walk
+  later. A C/C++ expression interpreter stays out of this phase
+- [x] Raw wasm-local capture and `local N = type value` (`--trace-locals`,
+  experiment 4). A DWARF source name is part of the walker below
+- [x] Same for globals via `global.get` (`--trace-globals`,
+  `waos_trace_globals`). `dbg_echo` exits 0 and `dbg_fail` exits 2.
+  `traceLog` length is unchanged. Numbers are in `PRD.md` §4.4
+- [x] Walker (B): `.debug_info` names and types, struct and array fields
+  from linear memory at the trace point, one pointer deref, depth limit 3.
+  `calc(4)` prints `n = 4`, `acc` (0, then 2), and `i`. `struct.c` prints
+  `p = { x: 5, y: 7 }`
+- [x] `--trace-changed` attributes each linear-memory store to the line that
+  wrote it (`$wad__traceStore`). `struct.c` prints `p.x = 5` on `p.x = 5`
+  and `p.y = 7` on `p.y = 7`. `dbg_echo` exits 0 and `dbg_fail` exits 2.
+  `traceLog` length is unchanged. Numbers are in `PRD.md` §4.4
+- [ ] libc++ `string` / `vector` as a special case
+- [ ] (later) Try D: feed the walker from LLVM, libdw, or gimli
 
-**Done when:** at least source-named local values are printable at trace
-points, or a follow-up design doc exists for the interpreter approach.
+**Done when:** a `-g` fixture prints source-named locals at trace points,
+and a struct field is readable from the memory snapshot. That part is met.
+libc++ layouts and D stay open.
 
 ---
 

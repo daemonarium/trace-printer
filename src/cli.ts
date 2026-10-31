@@ -8,20 +8,43 @@ import {
   loadSessionDir,
   loadTypeRegistryFromBytes,
   loadWaosrec,
+  frameBaseFromLogs,
   readTraceLocMap,
+  readTraceLocalMap,
+  readTraceGlobalMap,
   ReplayError,
   ReplayRuntime,
+  type MemoryPlanSite,
+  type TraceGlobalEvent,
   type TraceLocMap,
+  type TraceLocalEvent,
+  type TraceLocalSlot,
   type TraceLogEntry,
+  type TraceMemoryEvent,
+  type TraceStoreEvent,
 } from '@daemonarium/replay'
 import { CliUsageError, defaultRegistryPath, parseArgs, usage } from './args.js'
+import {
+  memoryPlanFor,
+  pointeeType,
+  pointerFollowBytes,
+  readDwarf,
+  resolveField,
+  typeByteSize,
+  type DwarfInfo,
+} from './dwarfReader.js'
 import { instrumentTrace } from './instrument.js'
 import {
   classifyOutcome,
   exitCodeFor,
   formatReport,
   formatReportJson,
+  renderStoredBits,
+  type TraceGlobalPrint,
+  type TraceLocalPrint,
+  type TraceMemoryPrint,
   type TraceReportEntry,
+  type TraceStorePrint,
 } from './report.js'
 import {
   isDefaultSelection,
@@ -48,6 +71,225 @@ function joinTrace(log: TraceLogEntry[], map: TraceLocMap | undefined): TraceRep
   })
 }
 
+export function attachTraceValues(
+  entries: TraceReportEntry[],
+  traceLog: TraceLogEntry[],
+  localLog: TraceLocalEvent[],
+  slots: TraceLocalSlot[],
+  globalLog: TraceGlobalEvent[] = [],
+  globalSlots: { globalIndex: number; wasmType: number }[] = [],
+  memoryLog: TraceMemoryEvent[] = [],
+  storeLog: TraceStoreEvent[] = [],
+  dwarf?: DwarfInfo,
+  memoryPlan?: Map<number, MemoryPlanSite>
+): void {
+  attachLocals(entries, traceLog, localLog, slots)
+  attachGlobals(entries, traceLog, globalLog, globalSlots)
+  attachMemory(entries, traceLog, memoryLog)
+  if (dwarf && memoryPlan && storeLog.length > 0) {
+    attachStores(entries, traceLog, storeLog, dwarf, memoryPlan, localLog, globalLog, memoryLog)
+  }
+}
+
+function attachLocals(
+  entries: TraceReportEntry[],
+  traceLog: TraceLogEntry[],
+  localLog: TraceLocalEvent[],
+  slots: TraceLocalSlot[]
+): void {
+  const types = new Map(slots.map((slot) => [`${slot.functionName}:${slot.localIndex}`, slot.wasmType]))
+  const buckets: TraceLocalPrint[][] = entries.map(() => [])
+  let traceAt = 0
+  for (const local of localLog) {
+    while (traceAt + 1 < traceLog.length && traceLog[traceAt + 1]!.seq <= local.seq) traceAt += 1
+    const current = traceLog[traceAt]
+    let index = -1
+    if (current && current.seq <= local.seq && current.locId === local.locId && current.frameIndex === local.frameIndex) {
+      index = traceAt
+    } else {
+      const nextAt = current && current.seq <= local.seq ? traceAt + 1 : traceAt
+      const upcoming = traceLog[nextAt]
+      if (upcoming && upcoming.seq > local.seq && upcoming.locId === local.locId && upcoming.frameIndex === local.frameIndex) {
+        index = nextAt
+      }
+    }
+    if (index < 0) continue
+    const entry = entries[index]
+    if (!entry) continue
+    buckets[index]!.push({
+      localIndex: local.localIndex,
+      wasmType: types.get(`${entry.functionName}:${local.localIndex}`),
+      bits: local.bits,
+    })
+  }
+  entries.forEach((entry, index) => {
+    const locals = buckets[index] ?? []
+    if (locals.length > 0) entry.locals = locals
+  })
+}
+
+function attachGlobals(
+  entries: TraceReportEntry[],
+  traceLog: TraceLogEntry[],
+  globalLog: TraceGlobalEvent[],
+  slots: { globalIndex: number; wasmType: number }[]
+): void {
+  const types = new Map(slots.map((slot) => [slot.globalIndex, slot.wasmType]))
+  const buckets: TraceGlobalPrint[][] = entries.map(() => [])
+  let traceAt = 0
+  for (const global of globalLog) {
+    while (traceAt + 1 < traceLog.length && traceLog[traceAt + 1]!.seq <= global.seq) traceAt += 1
+    const current = traceLog[traceAt]
+    let index = -1
+    if (current && current.seq <= global.seq && current.locId === global.locId && current.frameIndex === global.frameIndex) {
+      index = traceAt
+    } else {
+      const nextAt = current && current.seq <= global.seq ? traceAt + 1 : traceAt
+      const upcoming = traceLog[nextAt]
+      if (upcoming && upcoming.seq > global.seq && upcoming.locId === global.locId && upcoming.frameIndex === global.frameIndex) {
+        index = nextAt
+      }
+    }
+    if (index < 0) continue
+    buckets[index]!.push({
+      globalIndex: global.globalIndex,
+      wasmType: types.get(global.globalIndex),
+      bits: global.bits,
+    })
+  }
+  entries.forEach((entry, index) => {
+    const globals = buckets[index] ?? []
+    if (globals.length > 0) entry.globals = globals
+  })
+}
+
+function traceIndexFor(
+  traceLog: TraceLogEntry[],
+  traceAt: number,
+  event: { seq: number; locId: number; frameIndex: number }
+): { index: number; traceAt: number } {
+  let cursor = traceAt
+  while (cursor + 1 < traceLog.length && traceLog[cursor + 1]!.seq <= event.seq) cursor += 1
+  const current = traceLog[cursor]
+  if (current && current.seq <= event.seq && current.locId === event.locId && current.frameIndex === event.frameIndex) {
+    return { index: cursor, traceAt: cursor }
+  }
+  const nextAt = current && current.seq <= event.seq ? cursor + 1 : cursor
+  const upcoming = traceLog[nextAt]
+  if (upcoming && upcoming.seq > event.seq && upcoming.locId === event.locId && upcoming.frameIndex === event.frameIndex) {
+    return { index: nextAt, traceAt: cursor }
+  }
+  return { index: -1, traceAt: cursor }
+}
+
+function pointerAddress(
+  memoryLog: TraceMemoryEvent[],
+  frameIndex: number,
+  locIds: Set<number>,
+  offset: number,
+  seq: number
+): number | undefined {
+  let bytes: Uint8Array | undefined
+  for (const event of memoryLog) {
+    if (event.seq > seq) break
+    if (event.frameIndex !== frameIndex || event.offset !== offset || !locIds.has(event.locId)) continue
+    bytes = event.bytes
+  }
+  if (!bytes || bytes.length < 4) return undefined
+  return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true)
+}
+
+function describeStore(
+  entry: TraceReportEntry,
+  store: TraceStoreEvent,
+  dwarf: DwarfInfo,
+  memoryPlan: Map<number, MemoryPlanSite>,
+  localLog: TraceLocalEvent[],
+  globalLog: TraceGlobalEvent[],
+  memoryLog: TraceMemoryEvent[]
+): TraceStorePrint | undefined {
+  const sub = dwarf.subs.get(entry.functionName)
+  const site = memoryPlan.get(store.locId)
+  if (!sub || !site) return undefined
+  const base = frameBaseFromLogs(site, store.seq, store.frameIndex, localLog, globalLog)
+  if (base === undefined) return undefined
+  const locIds = new Set(site.locIds)
+  for (const variable of sub.vars) {
+    if (variable.loc.kind !== 'fbreg') continue
+    const byteSize = typeByteSize(dwarf, variable.type)
+    const start = base + variable.loc.offset
+    let fieldOffset: number | undefined
+    let typeRef = variable.type
+    if (byteSize > 0 && store.addr >= start && store.addr < start + byteSize) {
+      fieldOffset = store.addr - start
+    } else if (pointerFollowBytes(dwarf, variable.type) > 0) {
+      const pointee = pointerAddress(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq)
+      const follow = pointerFollowBytes(dwarf, variable.type)
+      const pointeeTypeRef = pointeeType(dwarf, variable.type)
+      if (pointee !== undefined && pointeeTypeRef !== undefined && store.addr >= pointee && store.addr < pointee + follow) {
+        fieldOffset = store.addr - pointee
+        typeRef = pointeeTypeRef
+      }
+    }
+    if (fieldOffset === undefined) continue
+    const field = resolveField(dwarf, typeRef, fieldOffset)
+    if (!field) continue
+    return {
+      name: variable.name,
+      fieldPath: field.path,
+      value: renderStoredBits(dwarf, field.typeRef, store.bits, store.size, store.follow),
+    }
+  }
+  return undefined
+}
+
+function attachStores(
+  entries: TraceReportEntry[],
+  traceLog: TraceLogEntry[],
+  storeLog: TraceStoreEvent[],
+  dwarf: DwarfInfo,
+  memoryPlan: Map<number, MemoryPlanSite>,
+  localLog: TraceLocalEvent[],
+  globalLog: TraceGlobalEvent[],
+  memoryLog: TraceMemoryEvent[]
+): void {
+  const buckets: TraceStorePrint[][] = entries.map(() => [])
+  let traceAt = 0
+  for (const store of storeLog) {
+    const found = traceIndexFor(traceLog, traceAt, store)
+    traceAt = found.traceAt
+    if (found.index < 0) continue
+    const entry = entries[found.index]
+    if (!entry) continue
+    const print = describeStore(entry, store, dwarf, memoryPlan, localLog, globalLog, memoryLog)
+    if (print) buckets[found.index]!.push(print)
+  }
+  entries.forEach((entry, index) => {
+    const stores = buckets[index] ?? []
+    if (stores.length > 0) entry.stores = stores
+  })
+}
+
+function attachMemory(
+  entries: TraceReportEntry[],
+  traceLog: TraceLogEntry[],
+  memoryLog: TraceMemoryEvent[]
+): void {
+  const buckets = new Map<string, TraceMemoryPrint[]>()
+  for (const event of memoryLog) {
+    const key = `${event.frameIndex}:${event.locId}:${event.seq}`
+    const list = buckets.get(key) ?? []
+    list.push({ offset: event.offset, bytes: event.bytes, follow: event.follow })
+    buckets.set(key, list)
+  }
+  entries.forEach((entry, index) => {
+    const trace = traceLog[index]
+    if (!trace) return
+    const found = buckets.get(`${entry.frameIndex}:${entry.locId}:${trace.seq}`)
+    if (found && found.length > 0) entry.memory = found
+  })
+}
+
 export async function main(argv: string[]): Promise<number> {
   let args
   try {
@@ -68,14 +310,37 @@ export async function main(argv: string[]): Promise<number> {
     ? await loadSessionDir(args.path, registry)
     : loadWaosrec(new Uint8Array(readFileSync(args.path)), registry)
 
+  const originalCode = dump.code
+  const dwarf: DwarfInfo | undefined = args.trace ? readDwarf(originalCode) : undefined
+  const captureLocals = args.traceLocals || args.traceChanged
+  const captureStores = args.traceStores || args.traceChanged
   if (args.trace) {
-    dump.code = instrumentTrace(dump.code, args.traceLines)
+    dump.code = instrumentTrace(originalCode, args.traceLines, captureLocals, args.traceGlobals, captureStores)
   }
   const locMap = args.trace ? readTraceLocMap(dump.code) : undefined
+  const localMap = captureLocals ? readTraceLocalMap(dump.code) : undefined
+  const globalMap = args.traceGlobals ? readTraceGlobalMap(dump.code) : undefined
+  const memoryPlan = dwarf && locMap && (captureLocals || args.traceGlobals || captureStores)
+    ? memoryPlanFor(dwarf, locMap.entries)
+    : undefined
 
   const runtime = await ReplayRuntime.create(
     dump,
-    args.trace ? { trace: { module: 'waos', name: 'waos_trace' } } : undefined
+    args.trace
+      ? {
+        trace: { module: 'waos', name: 'waos_trace' },
+        traceLocal: captureLocals
+          ? { module: 'waos', name: 'waos_trace_local' }
+          : undefined,
+        traceGlobal: args.traceGlobals
+          ? { module: 'waos', name: 'waos_trace_global' }
+          : undefined,
+        traceStore: captureStores
+          ? { module: 'waos', name: 'waos_trace_store' }
+          : undefined,
+        memoryPlan,
+      }
+      : undefined
   )
   let error: ReplayError | undefined
   try {
@@ -89,6 +354,20 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   const trace = args.trace ? joinTrace(runtime.host.traceLog, locMap) : undefined
+  if (trace && (captureLocals || args.traceGlobals || captureStores || runtime.host.memoryLog.length > 0)) {
+    attachTraceValues(
+      trace,
+      runtime.host.traceLog,
+      runtime.host.localLog,
+      localMap?.locals ?? [],
+      runtime.host.globalLog,
+      globalMap?.globals ?? [],
+      runtime.host.memoryLog,
+      runtime.host.storeLog,
+      dwarf,
+      memoryPlan
+    )
+  }
   let traceFrames: ResolvedTraceFrames | undefined
   if (args.trace) {
     const messages = enrichRpcMessages(
@@ -115,10 +394,12 @@ export async function main(argv: string[]): Promise<number> {
     state: runtime.state,
     error,
     trace,
+    dwarf,
     traceFrames,
     traceSelectionLabel: args.trace && !isDefaultSelection(args.traceSelection)
       ? selectionLabel(args.traceSelection)
       : undefined,
+    traceChanged: args.traceChanged,
   }
   const text = args.format === 'json' ? formatReportJson(input) : formatReport(input)
   process.stdout.write(text)

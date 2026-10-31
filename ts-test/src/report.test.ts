@@ -175,6 +175,272 @@ describe('formatReport', () => {
     expect(json.trace[0]!.text).to.equal('trace: fn=calc block=block calc.c:11')
   })
 
+  it('prints raw local values under the trace line', () => {
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [{
+        frameIndex: 0,
+        locId: 3,
+        functionName: 'hold',
+        blockName: 'block',
+        instructionOffset: 0,
+        file: '',
+        line: 0,
+        column: 0,
+        manaUsed: 1,
+        locals: [
+          { localIndex: 0, wasmType: 0, bits: 4n },
+          { localIndex: 2, wasmType: 1, bits: (1n << 64n) - 1n },
+          { localIndex: 1, bits: 4n },
+        ],
+      }],
+    })
+    const text = formatReport(report)
+    const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    expect(timeline.split('\n')).to.deep.equal([
+      '[0] stimulus process_data_event sock=0',
+      '  trace: fn=hold block=block  local 0 = i32 4, local 2 = i64 -1, local 1 = i64 4',
+    ])
+    const json = JSON.parse(formatReportJson(report)) as {
+      trace: { locals: { index: number, bits: string, text: string }[] }[]
+    }
+    expect(json.trace[0]!.locals.map((local) => local.bits)).to.deep.equal([
+      '4',
+      '18446744073709551615',
+      '4',
+    ])
+    expect(json.trace[0]!.locals[1]!.text).to.equal('local 2 = i64 -1')
+  })
+
+  it('keeps a long local list on its own lines', () => {
+    const locals = Array.from({ length: 9 }, (_, index) => ({
+      localIndex: index,
+      wasmType: 0,
+      bits: BigInt(index),
+    }))
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [{
+        frameIndex: 0,
+        locId: 1,
+        functionName: 'hold',
+        blockName: 'block',
+        instructionOffset: 0,
+        file: '',
+        line: 0,
+        column: 0,
+        manaUsed: 0,
+        locals,
+      }],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('  trace: fn=hold block=block\n')
+    expect(text).to.include('    local 0 = i32 0')
+    expect(text).to.include('    local 8 = i32 8')
+    expect(text).to.not.include('local 0 = i32 0, local 1')
+  })
+
+  it('prints source names for memory variables and one struct deref', () => {
+    const intType = 1
+    const pointType = 2
+    const pointerType = 3
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const point = new Uint8Array(8)
+    const view = new DataView(point.buffer)
+    view.setInt32(0, 5, true)
+    view.setInt32(4, 7, true)
+    const dwarf = {
+      types: new Map<number, {
+        kind: 'base' | 'struct' | 'pointer'
+        name?: string
+        encoding?: number
+        byteSize: number
+        type?: number
+        members?: { name: string; type: number; offset: number }[]
+      }>([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+        [pointType, {
+          kind: 'struct',
+          name: 'Point',
+          byteSize: 8,
+          members: [
+            { name: 'x', type: intType, offset: 0 },
+            { name: 'y', type: intType, offset: 4 },
+          ],
+        }],
+        [pointerType, { kind: 'pointer', type: pointType, byteSize: 4 }],
+      ]),
+      subs: new Map([
+        ['calc', {
+          name: 'calc',
+          frameBase: { kind: 'local' as const, index: 1 },
+          vars: [
+            { name: 'n', type: intType, loc: { kind: 'fbreg' as const, offset: 12 } },
+            { name: 'acc', type: intType, loc: { kind: 'fbreg' as const, offset: 8 } },
+          ],
+        }],
+        ['read', {
+          name: 'read',
+          vars: [
+            { name: 'p', type: pointerType, loc: { kind: 'fbreg' as const, offset: 12 } },
+          ],
+        }],
+      ]),
+    }
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      trace: [
+        {
+          frameIndex: 0,
+          locId: 1,
+          functionName: 'calc',
+          blockName: '',
+          instructionOffset: 1,
+          file: '',
+          line: 0,
+          column: 0,
+          manaUsed: 0,
+          memory: [
+            { offset: 12, bytes: i32(4) },
+            { offset: 8, bytes: i32(2) },
+          ],
+        },
+        {
+          frameIndex: 0,
+          locId: 2,
+          functionName: 'read',
+          blockName: '',
+          instructionOffset: 0,
+          file: '',
+          line: 0,
+          column: 0,
+          manaUsed: 0,
+          memory: [{ offset: 12, bytes: i32(0x100), follow: point }],
+        },
+      ],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('n = 4, acc = 2')
+    expect(text).to.include('p = { x: 5, y: 7 }')
+    const json = JSON.parse(formatReportJson(report)) as {
+      trace: { variables: { name: string; type: string; value: string }[] }[]
+    }
+    expect(json.trace[0]!.variables).to.deep.equal([
+      { name: 'n', type: 'int', value: '4' },
+      { name: 'acc', type: 'int', value: '2' },
+    ])
+    expect(json.trace[1]!.variables[0]).to.deep.equal({
+      name: 'p',
+      type: 'Point*',
+      value: '{ x: 5, y: 7 }',
+    })
+  })
+
+  it('prints only the struct field that changed when asked', () => {
+    const intType = 1
+    const pointType = 2
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const point = (x: number, y: number) => {
+      const bytes = new Uint8Array(8)
+      const view = new DataView(bytes.buffer)
+      view.setInt32(0, x, true)
+      view.setInt32(4, y, true)
+      return bytes
+    }
+    const dwarf = {
+      types: new Map([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+        [pointType, {
+          kind: 'struct',
+          name: 'Point',
+          byteSize: 8,
+          members: [
+            { name: 'x', type: intType, offset: 0 },
+            { name: 'y', type: intType, offset: 4 },
+          ],
+        }],
+      ]),
+      subs: new Map([
+        ['demo', {
+          name: 'demo',
+          vars: [{ name: 'p', type: pointType, loc: { kind: 'fbreg' as const, offset: 8 } }],
+        }],
+        ['read', {
+          name: 'read',
+          vars: [{ name: 'n', type: intType, loc: { kind: 'fbreg' as const, offset: 4 } }],
+        }],
+      ]),
+    }
+    const step = (
+      locId: number,
+      functionName: string,
+      bytes: Uint8Array,
+      offset: number,
+      stores?: { name: string; fieldPath: string[]; value: string }[]
+    ) => ({
+      frameIndex: 0,
+      locId,
+      functionName,
+      blockName: '',
+      instructionOffset: locId,
+      file: '',
+      line: 0,
+      column: 0,
+      manaUsed: 0,
+      memory: [{ offset, bytes }],
+      stores,
+    })
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      traceChanged: true,
+      trace: [
+        step(1, 'demo', point(0, 0), 8),
+        step(2, 'demo', point(5, 0), 8, [{ name: 'p', fieldPath: ['x'], value: '5' }]),
+        step(3, 'demo', point(5, 7), 8, [{ name: 'p', fieldPath: ['y'], value: '7' }]),
+        step(4, 'demo', point(5, 7), 8),
+        step(5, 'read', i32(4), 4),
+        step(3, 'demo', point(5, 8), 8, [{ name: 'p', fieldPath: ['y'], value: '8' }]),
+        step(1, 'demo', point(1, 1), 8),
+      ],
+    })
+    const text = formatReport(report)
+    const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    expect(timeline.split('\n')).to.deep.equal([
+      '[0] stimulus process_data_event sock=0',
+      '  trace: fn=demo block=#1  p = { x: 0, y: 0 }',
+      '  trace: fn=demo block=#2  p.x = 5',
+      '  trace: fn=demo block=#3  p.y = 7',
+      '  trace: fn=demo block=#4',
+      '  trace: fn=read block=#5  n = 4',
+      '  trace: fn=demo block=#3  p.y = 8',
+      '  trace: fn=demo block=#1  p = { x: 1, y: 1 }',
+    ])
+    const json = JSON.parse(formatReportJson(report)) as {
+      trace: { variables: { name: string; type: string; value: string }[] }[]
+    }
+    expect(json.trace[1]!.variables).to.deep.equal([
+      { name: 'p', type: 'Point', value: '{ x: 5, y: 0 }' },
+    ])
+    const stores = (json.trace[1] as { stores: { name: string; fieldPath: string[]; value: string }[] }).stores
+    expect(stores).to.deep.equal([
+      { name: 'p', fieldPath: ['x'], value: '5' },
+    ])
+  })
+
   it('prints a source file once, then the numbered line text', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'trace-src-'))
     const calc = path.join(root, 'src', 'calc.c')
@@ -633,6 +899,10 @@ describe('parseArgs', () => {
     const args = parseArgs(['rec.waosrec', '--trace'])
     expect(args.trace).to.equal(true)
     expect(args.traceLines).to.equal(false)
+    expect(args.traceLocals).to.equal(false)
+    expect(args.traceGlobals).to.equal(false)
+    expect(args.traceChanged).to.equal(false)
+    expect(args.traceStores).to.equal(false)
     expect(args.traceSelection.startup).to.equal(false)
     expect(args.traceSelection.frames).to.have.length(0)
     expect(args.traceSelection.requests).to.have.length(0)
@@ -655,6 +925,10 @@ describe('parseArgs', () => {
 
   it('rejects a trace selector without --trace', () => {
     expect(() => parseArgs(['rec.waosrec', '--trace-lines'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-locals'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-globals'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-changed'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-stores'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-frame=1'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-frame='])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-request=nope'])).to.throw(CliUsageError)

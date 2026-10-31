@@ -28,6 +28,8 @@ import {
   loadSessionDir,
   loadTypeRegistryFromBytes,
   readTraceLocMap,
+  readTraceLocalMap,
+  readTraceGlobalMap,
   type DecodedFrame,
   type TraceLocEntry,
   type TraceLogEntry,
@@ -299,6 +301,83 @@ async function measure(label: string, wasmName: string, calls: { member: string;
     expect(lineCli.status, lineCli.stderr.slice(0, 500)).to.equal(cli.status)
     const printed = (text: string) => text.match(/printed: (\d+)/)?.[1]
     expect(printed(lineCli.stdout), `${label} --trace-lines print`).to.equal(printed(cli.stdout))
+    const localWasm = instrumentTrace(originalCode, false, true)
+    expect(readTraceLocMap(localWasm)?.entries.length, `${label} locals loc map`).to.equal(locMap?.entries.length)
+    expect(readTraceLocalMap(localWasm), `${label} locals section`).to.be.ok
+    const localRuntime = await ReplayRuntime.create(
+      { ...dump, code: localWasm },
+      {
+        trace: { module: 'waos', name: 'waos_trace' },
+        traceLocal: { module: 'waos', name: 'waos_trace_local' },
+      }
+    )
+    let localTrapped = false
+    try {
+      localRuntime.run()
+    } catch (error) {
+      if (!(error instanceof ReplayError)) throw error
+      localTrapped = true
+    }
+    expect(localTrapped, `${label} --trace-locals trap`).to.equal(trapped)
+    expect(localRuntime.host.traceLog.length, `${label} --trace-locals trace count`).to.equal(runtime.host.traceLog.length)
+    expect(localRuntime.host.localLog.length, `${label} --trace-locals local count`).to.be.greaterThan(runtime.host.traceLog.length)
+    const localCli = runCli([root, '--trace', '--trace-locals'])
+    expect(localCli.status, localCli.stderr.slice(0, 500)).to.equal(cli.status)
+    console.log([
+      `  locals wasm bytes: ${localWasm.length} (blocks ${dump.code.length}, original ${originalCode.length})`,
+      `  localLog: ${localRuntime.host.localLog.length} traceLog: ${localRuntime.host.traceLog.length}`,
+    ].join('\n'))
+    const globalWasm = instrumentTrace(originalCode, false, false, true)
+    expect(readTraceLocMap(globalWasm)?.entries.length, `${label} globals loc map`).to.equal(locMap?.entries.length)
+    expect(readTraceGlobalMap(globalWasm), `${label} globals section`).to.be.ok
+    const globalRuntime = await ReplayRuntime.create(
+      { ...dump, code: globalWasm },
+      {
+        trace: { module: 'waos', name: 'waos_trace' },
+        traceGlobal: { module: 'waos', name: 'waos_trace_global' },
+      }
+    )
+    let globalTrapped = false
+    try {
+      globalRuntime.run()
+    } catch (error) {
+      if (!(error instanceof ReplayError)) throw error
+      globalTrapped = true
+    }
+    expect(globalTrapped, `${label} --trace-globals trap`).to.equal(trapped)
+    expect(globalRuntime.host.traceLog.length, `${label} --trace-globals trace count`).to.equal(runtime.host.traceLog.length)
+    expect(globalRuntime.host.globalLog.length, `${label} --trace-globals global count`).to.be.greaterThan(0)
+    const globalCli = runCli([root, '--trace', '--trace-globals'])
+    expect(globalCli.status, globalCli.stderr.slice(0, 500)).to.equal(cli.status)
+    console.log([
+      `  globals wasm bytes: ${globalWasm.length} (blocks ${dump.code.length}, original ${originalCode.length})`,
+      `  globalLog: ${globalRuntime.host.globalLog.length} traceLog: ${globalRuntime.host.traceLog.length}`,
+    ].join('\n'))
+    const storeWasm = instrumentTrace(originalCode, false, false, false, true)
+    expect(readTraceLocMap(storeWasm)?.entries.length, `${label} stores loc map`).to.equal(locMap?.entries.length)
+    const storeRuntime = await ReplayRuntime.create(
+      { ...dump, code: storeWasm },
+      {
+        trace: { module: 'waos', name: 'waos_trace' },
+        traceStore: { module: 'waos', name: 'waos_trace_store' },
+      }
+    )
+    let storeTrapped = false
+    try {
+      storeRuntime.run()
+    } catch (error) {
+      if (!(error instanceof ReplayError)) throw error
+      storeTrapped = true
+    }
+    expect(storeTrapped, `${label} --trace-stores trap`).to.equal(trapped)
+    expect(storeRuntime.host.traceLog.length, `${label} --trace-stores trace count`).to.equal(runtime.host.traceLog.length)
+    expect(storeRuntime.host.storeLog.length, `${label} --trace-stores store count`).to.be.greaterThan(0)
+    const storeCli = runCli([root, '--trace', '--trace-changed'])
+    expect(storeCli.status, storeCli.stderr.slice(0, 500)).to.equal(cli.status)
+    console.log([
+      `  stores wasm bytes: ${storeWasm.length} (blocks ${dump.code.length}, original ${originalCode.length})`,
+      `  storeLog: ${storeRuntime.host.storeLog.length} traceLog: ${storeRuntime.host.traceLog.length}`,
+    ].join('\n'))
   } finally {
     await rm(root, { recursive: true, force: true })
   }

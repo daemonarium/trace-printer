@@ -16,6 +16,10 @@ export interface CliArgs {
   format: ReportFormat
   trace: boolean
   traceLines: boolean
+  traceLocals: boolean
+  traceGlobals: boolean
+  traceStores: boolean
+  traceChanged: boolean
   traceSelection: TraceSelection
 }
 
@@ -29,12 +33,18 @@ export class CliUsageError extends Error {
 export function usage(): string {
   return [
     'Usage: trace-printer <recording.waosrec | session-dir> [--registry <rpc_description.bin>] [--format text|json] [--trace]',
-    '         [--trace-lines] [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
+    '         [--trace-lines] [--trace-locals] [--trace-globals] [--trace-stores] [--trace-changed]',
+    '         [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
     '',
     'Replays a recording and prints the event timeline.',
     '--trace instruments the module and prints the function/block trace.',
     '--trace-lines also traces each is_stmt source line inside a block. It requires --trace.',
-    'A module with no DWARF gets no extra calls.',
+    '--trace-locals records raw wasm local bits and prints local N = type value. It requires --trace.',
+    '--trace-globals records raw wasm global bits and prints global N = type value. It requires --trace.',
+    'A module with no DWARF gets no extra line calls. Local and global capture do not need DWARF.',
+    'With DWARF, --trace-locals names memory variables (n = 4) from the frame at each trace point.',
+    '--trace-stores records each linear-memory store. It requires --trace.',
+    '--trace-changed attributes each store to the line that wrote it (p.x = 5 on that line). It requires --trace and turns on store and local capture.',
     'With no further selector, every monitor frame is included and startup is omitted.',
     '--trace-startup prints calls during _initialize / start.',
     '--trace-frame selects monitor frames. 4 is one frame, 1:4 is a range,',
@@ -61,6 +71,10 @@ export function parseArgs(argv: string[]): CliArgs {
   let format: ReportFormat = 'text'
   let trace = false
   let traceLines = false
+  let traceLocals = false
+  let traceGlobals = false
+  let traceStores = false
+  let traceChanged = false
   const traceSelection = emptyTraceSelection()
 
   for (let i = 0; i < argv.length; i++) {
@@ -74,6 +88,22 @@ export function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === '--trace-lines') {
       traceLines = true
+      continue
+    }
+    if (arg === '--trace-locals') {
+      traceLocals = true
+      continue
+    }
+    if (arg === '--trace-globals') {
+      traceGlobals = true
+      continue
+    }
+    if (arg === '--trace-stores') {
+      traceStores = true
+      continue
+    }
+    if (arg === '--trace-changed') {
+      traceChanged = true
       continue
     }
     if (arg === '--trace-startup') {
@@ -114,10 +144,10 @@ export function parseArgs(argv: string[]): CliArgs {
   }
 
   if (!path) throw new CliUsageError('missing recording path')
-  if (!trace && (traceLines || !isDefaultSelection(traceSelection))) {
-    throw new CliUsageError('--trace-lines, --trace-startup, --trace-frame, and --trace-request require --trace')
+  if (!trace && (traceLines || traceLocals || traceGlobals || traceStores || traceChanged || !isDefaultSelection(traceSelection))) {
+    throw new CliUsageError('--trace-lines, --trace-locals, --trace-globals, --trace-stores, --trace-changed, --trace-startup, --trace-frame, and --trace-request require --trace')
   }
-  return { path, registry, format, trace, traceLines, traceSelection }
+  return { path, registry, format, trace, traceLines, traceLocals, traceGlobals, traceStores, traceChanged, traceSelection }
 }
 
 function optionValue(

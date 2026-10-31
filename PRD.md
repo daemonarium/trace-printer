@@ -119,18 +119,39 @@ leaves `line` at 0, so the line stays `fn` / `block`.
 
 ### Phase 3 — Variable values
 
-The hardest part. The realistic spectrum:
+Decided. Capture and display stay separate. The injector does not read
+`.debug_info` and does not understand C++.
 
-- **Locals / globals** — injectable via `local.get` / `global.get` + a value
-  import. Less useful to AI than source-named variables, but cheap.
-- **Source-named variables** — needs DWARF to map `localIdx` → source variable
-  name, combined with the local-value injection above.
-- **Full source-level inspection** — may require a C++ interpreter / stepper
-  the way Chrome DevTools does it, rather than injection alone. This is
-  explicitly a later investigation, not part of the first variable-value
-  delivery.
+**Capture.** Same shape as the trace call. After `local.set` / `local.tee`,
+a `local.get` plus a void value import records the scalar. Globals use
+`global.get` and come after locals. The wasm type (`i32` / `i64` / `f32` /
+`f64`) comes from the function signature. The call is void, so OUT bytes
+and mana stay the same. Locals first.
 
-Phase 3 starts only after Phase 2 proves DWARF mapping is reliable.
+**Display.** Three layers. Raw scalars are already useful to an AI
+(`acc = 4`, or `local 3 = 4` when the module has no DWARF name). On top of
+that:
+
+- **B, the path we build.** A type-driven memory walker in the printer. It
+  reads `.debug_info` for the source name, the type, and
+  `DW_AT_data_member_location`, and it reads linear memory at the trace
+  call for the bytes behind a pointer. Scalars print as values. Pointers
+  dereference one level into that snapshot. Structs and arrays lay out
+  field by field, with a depth limit of 3. The first cut is in: `n = 4`,
+  `acc = 2`, and `p = { x: 5, y: 7 }` (`PRD.md` §4.4). `std::string` and
+  `std::vector` still need a libc++ layout special case. The walker does
+  not evaluate C++ expressions and does not call functions. Virtual bases
+  and vtables stay out.
+- **D, later, if the hand-rolled DIE walk is the limit.** A mature DWARF
+  reader supplies the same type tree: LLVM (already linked into
+  wasm-determinism), libdw, or gimli. The walker stays. The reader changes.
+- **Outside this phase.** A full C/C++ expression interpreter, the Chrome
+  DevTools path (`@vscode/dwarf-debugging` wraps the DevTools frontend
+  worker). Raw values plus B plus D should be enough for the structures in
+  this code.
+
+The printer does the interpretation. The injector only emits raw scalars
+and the trace point they belong to.
 
 ---
 
@@ -262,6 +283,55 @@ have their own entries. A module with no DWARF gets zero extra calls:
 `dbg_echo` and `dbg_fail` keep the same loc-map length, the same printed
 count, and exits 0 and 2.
 
+`--trace-locals` is the opt-in raw local capture. It does not read
+`.debug_info`. After each `local.set` / `local.tee`, and once per parameter
+at function entry, it emits `call $wad__traceLocal(locId, localIndex, bits)`.
+`bits` is an i64: i32 and f32 are zero-extended, f64 is reinterpreted. The
+`locId` is the dominating trace point, baked into the call. The static
+table `waos_trace_locals` lists every packable slot as
+`(function, index, wasm type)` so a later walker can join the bits to a
+DWARF name. A catch `pop` stays the first instruction; its value call is
+the next sibling. `-O0` clang keeps C locals such as `acc` in linear
+memory, so this log is wasm slots (`local 0` for `calc`'s parameter), not
+source names. On `dbg_echo` the block-traced module is 944182 bytes and
+the local-traced module is 1436994; `traceLog` stays 39379 and `localLog`
+is 92251, exit 0. On `dbg_fail` the sizes are 944456 and 1437071; `traceLog`
+stays 41355 and `localLog` is 97134, exit 2. `calc(4)` still returns 2 and
+records local 0 as i32 4.
+
+`--trace-globals` is the same capture for wasm globals. After each
+`global.set`, and once per packable global at function entry, it emits
+`call $wad__traceGlobal(locId, globalIndex, bits)`. The static table is
+`waos_trace_globals`. The printer shows `global N = i32 value` when the
+function has no DWARF name. On `dbg_echo` the block-traced module is
+944182 bytes and the global-traced module is 1231582; `traceLog` stays
+39379 and `globalLog` is 104023, exit 0. On `dbg_fail` the sizes are
+944456 and 1231992; `traceLog` stays 41355 and `globalLog` is 109535,
+exit 2.
+
+`--trace-stores` wraps every `i32`/`i64`/`f32`/`f64` store (including
+`store8`/`store16`) with `call $wad__traceStore(locId, addr, bits, size)`.
+The `locId` is the source line that contains the store, not an inner block.
+`--trace-changed` turns that capture on, plus local capture so the frame
+base is known, and prints the field on the writing line: `p.x = 5` sits on
+`p.x = 5`, not on the next line. A pointer spill prints the pointee
+(`p = { x: 5, y: 7 }` on `int read(struct Point* p)`). A value that is only
+read is printed once, on its first line. On `dbg_echo` the store-traced
+module is 1266381 bytes; `traceLog` stays 39379 and `storeLog` is 44086,
+exit 0. On `dbg_fail` the size is 1266700; `traceLog` stays 41355 and
+`storeLog` is 46077, exit 2.
+
+The walker (B) is the first cut of source names. It reads `.debug_info`
+in the printer, not in the injector. A variable at `DW_OP_fbreg` is read
+from the module's linear memory at the trace call, using the frame-base
+wasm local (or global) already captured. One pointer is followed into
+that same snapshot. Struct and array fields print up to depth 3.
+`calc(4)` with `--trace --trace-lines --trace-locals` prints `n = 4`,
+`acc = 0` on `acc += i` and `acc = 2` on the next line, and `i` as
+0, 1, 2, 3, then 4 at the failing check. `struct.c`'s `Point*` prints
+`p = { x: 5, y: 7 }`. `std::string`, `std::vector`, and a mature DWARF
+reader (D) stay open.
+
 ### 4.5 Reuse, do not fork, the replay runtime
 
 `ReplayRuntime` and `ReplayHost` in
@@ -289,9 +359,14 @@ Ordered cheapest first. Each de-risks one unknown.
    `dbg_echo` replay with `--trace` keeps the same OUT bytes as the
    uninstrumented run, and the report prints `fn=` / `block=` lines between
    the data event and the following expect.
-4. **Local value capture.** Extend the tracer to insert `local.get` + a value
-   import after `local.set/tee`. Assert determinism again. Measures module
-   size growth and trace event count.
+4. **Local value capture.** Done. `--trace-locals` requires `--trace`. One
+   packed import `$wad__traceLocal (param i32 i32 i64)` records the
+   dominating `locId`, the wasm local index, and the raw bits. Parameters
+   are snapshotted at function entry. The static table is the
+   `waos_trace_locals` custom section. The printer shows
+   `local N = i32 4` under that trace point. Source names and memory-resident
+   C locals are the walker's job. The walker now prints those names from
+   `.debug_info` and the frame memory. Numbers are in §4.4.
 5. **Trace volume.** Done. Counts are in §4.4. The print drops startup and
    the second copy of the log, and keeps every data frame. One `echo` data
    frame is 2225 block entries, so a frame window is not enough. Phase 2
@@ -336,5 +411,8 @@ print stays per block.
   whose line is one of the source lines. `dbg_echo` has no DWARF and still
   prints `trace: fn=`.
 
-- For Phase 3 variable values, is injection + DWARF local mapping enough, or
-  do we need a C++ interpreter / stepper? Decided after Phase 2.
+- **Variable values (decided).** Capture is raw scalar injection. Display
+  is a type-driven memory walker in the printer (B). A mature DWARF reader
+  (D: LLVM, libdw, or gimli) can replace the hand-rolled DIE walk later.
+  A C/C++ expression interpreter stays out of this phase. Raw scalars plus
+  B plus D should be enough. Detail in Phase 3.

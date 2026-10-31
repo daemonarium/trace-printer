@@ -50,6 +50,9 @@ npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-startup
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-request=1
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-lines
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-locals
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-globals
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-lines --trace-changed
 ```
 
 `--trace` needs a built `wasmDeterminism` binary
@@ -72,7 +75,39 @@ omitted startup. `--trace-startup`, `--trace-frame`, and `--trace-request`
 replace that default and can be combined. `--trace-request=1` is the data
 frame that handled RPC request `#1`. `--trace-lines` adds a call where an
 `is_stmt` source line changes inside a block. A release module has no line
-table, so that flag adds nothing.
+table, so that flag adds nothing. `--trace-locals` prints the raw wasm slot
+on the trace line, `local 0 = i32 4`. With DWARF it also names the
+variables that live in the frame:
+
+```text
+  source: daemonarium/kernel/wasm-determinism/tests/fixtures/calc.c
+  5        acc += i;                  n = 4, acc = 0, i = 2
+  3    for (int i = 0; i < n; i++) {  n = 4, acc = 2, i = 2
+  8    return acc;                    n = 4, acc = 2, i = 4
+```
+
+Up to eight short values sit on the right of the line, in one column.
+A longer list stays on the following lines. The numbers are the values at
+the start of that trace point, so `acc += i` shows `acc` before the store
+and the next line shows the sum.
+
+`--trace-changed` records each linear-memory store and prints the field on
+the line that wrote it. It also turns on local capture, so the frame base
+is known. A value that is only read, such as `read`'s parameter, is printed
+once on the line where it first appears. A byte or short store is rendered
+from the low bytes of that store.
+
+```text
+  source: daemonarium/kernel/wasm-determinism/tests/fixtures/struct.c
+  12    p.x = 5;                   p.x = 5
+  13    p.y = 7;                   p.y = 7
+  14    return read(&p);
+   6  int read(struct Point* p) {  p = { x: 5, y: 7 }
+   7    return p->x;
+```
+
+`--trace-globals` prints `global N = i32 value` the same way for wasm
+globals. A module with no DWARF keeps the raw `local N` / `global N` lines.
 
 `--registry` overrides the default meta registry
 (`module-debugger/fixtures/waosrec.rpc_description.bin`). That blob describes
@@ -176,13 +211,22 @@ criterion is met.
 - [x] **8. Phase 2 — DWARF line mapping** — `file:line` beside `fn` /
   `block` when the module has DWARF, and `fn` / `block` alone when it does
   not
-- [ ] **9. Phase 3 — Variable values** — injection + DWARF local mapping or
-  C++ interpreter / stepper (decided after Phase 2)
+- [ ] **9. Phase 3 — Variable values** — walker B prints source names for
+  scalars, one pointer deref, and struct/array fields. `--trace-changed`
+  prints each store on the line that wrote it. libc++ `string` / `vector`
+  and a mature DWARF reader (D) are still open.
+  No C++ expression interpreter (`PRD.md` Phase 3)
 - [ ] **10. Polish** — usage, exit codes, `--trace`, and the tests are in
   place. `--no-trace` and `--trace-window N` are still open
 - [x] **11. Experiment 6 — Line-dense trace** — opt-in `--trace-lines`.
   A `-g` module records each `is_stmt` line (`acc += i`, `return`). A
   release module matches `--trace` (`PRD.md` §4.4)
+- [x] **12. Experiment 4 — Local value capture** — opt-in `--trace-locals`.
+  Prints `local N = type value`. The slot table is `waos_trace_locals`
+  (`PRD.md` §4.4)
+- [x] **13. Walker B and global capture** — opt-in `--trace-globals`.
+  DWARF names memory variables (`n = 4`, `p = { x: 5, y: 7 }`).
+  The slot table is `waos_trace_globals` (`PRD.md` §4.4)
 
 ## Phasing summary
 
@@ -191,7 +235,7 @@ criterion is met.
 | 0 | Event-timeline CLI | no |
 | 1 | Function / position trace | yes |
 | 2 | Source-line trace via DWARF | yes |
-| 3 | Variable values | yes (+ possibly C++ interpreter) |
+| 3 | Variable values (raw scalars, walker B for scalars and structs) | yes |
 
 See [`PRD.md`](./PRD.md) §3 for the full phasing and §5 for the experiment
 plan that de-risks each phase.
