@@ -10,6 +10,7 @@ import type {
   RecordingDump,
   ReplayState,
 } from '@daemonarium/replay'
+import { SourceIndex, sourceCodeLine, sourceWidth } from './sourceLines.js'
 import { isSelectedFrame, type ResolvedTraceFrames } from './traceSelection.js'
 
 export type ReplayOutcome = 'clean' | 'replay-error' | 'stopped'
@@ -182,19 +183,53 @@ function printedTrace(entries: TraceReportEntry[], frames: ResolvedTraceFrames |
   return entries.filter((entry) => isSelectedFrame(frames, entry.frameIndex))
 }
 
-function timelineLines(input: ReportInput): string[] {
-  const lines: string[] = []
+interface RenderedTrace {
+  timeline: string[]
+  textFor: (entry: TraceReportEntry) => string
+}
+
+function renderTrace(input: ReportInput): RenderedTrace {
   const printed = printedTrace(input.trace ?? [], input.traceFrames)
+  const sources = new SourceIndex()
+  const width = sourceWidth(printed.flatMap((entry) => {
+    return sources.lookup(entry.file, entry.line) ? [entry.line] : []
+  }))
+  const texts = new Map<TraceReportEntry, string>()
+  const lines: string[] = []
+  const run = { absolute: undefined as string | undefined }
+
+  const emit = (entry: TraceReportEntry, indent: string) => {
+    const hit = sources.lookup(entry.file, entry.line)
+    if (!hit) {
+      run.absolute = undefined
+      const text = traceLine(entry)
+      texts.set(entry, text)
+      lines.push(`${indent}${text}`)
+      return
+    }
+    if (run.absolute !== hit.absolute) {
+      lines.push(`${indent}source: ${hit.relative}`)
+      run.absolute = hit.absolute
+    }
+    const text = sourceCodeLine(entry.line, hit.text, width)
+    texts.set(entry, text)
+    lines.push(`${indent}${text}`)
+  }
+
   for (const entry of printed) {
-    if (entry.frameIndex < 0) lines.push(traceLine(entry))
+    if (entry.frameIndex < 0) emit(entry, '')
   }
   input.frames.forEach((frame, index) => {
+    run.absolute = undefined
     lines.push(frameLine(index, frame))
     for (const entry of printed) {
-      if (entry.frameIndex === index) lines.push(`  ${traceLine(entry)}`)
+      if (entry.frameIndex === index) emit(entry, '  ')
     }
   })
-  return lines
+  return {
+    timeline: lines,
+    textFor: (entry) => texts.get(entry) ?? traceLine(entry),
+  }
 }
 
 function traceSection(input: ReportInput): string[] {
@@ -211,11 +246,12 @@ function traceSection(input: ReportInput): string[] {
 
 export function formatReport(input: ReportInput): string {
   const outcome = classifyOutcome(input)
+  const rendered = renderTrace(input)
   const lines = [
     ...headerLines(input.dump, input.frames),
     '',
     'timeline:',
-    ...timelineLines(input),
+    ...rendered.timeline,
     '',
     'messages:',
     ...reportMessages(input),
@@ -250,6 +286,7 @@ export function formatReport(input: ReportInput): string {
 
 export function formatReportJson(input: ReportInput): string {
   const outcome = classifyOutcome(input)
+  const rendered = renderTrace(input)
   const at = input.state.index > 0 ? input.state.index - 1 : null
   const body = {
     outcome,
@@ -267,7 +304,7 @@ export function formatReportJson(input: ReportInput): string {
       ?? (outcome === 'stopped' && at !== null
         ? String(input.frames[at]?.header.error ?? '')
         : null),
-    timeline: timelineLines(input),
+    timeline: rendered.timeline,
     messages: reportMessages(input),
     trace: input.trace ? printedTrace(input.trace, input.traceFrames).map((entry) => ({
       frameIndex: entry.frameIndex,
@@ -279,7 +316,7 @@ export function formatReportJson(input: ReportInput): string {
       line: entry.line ?? 0,
       column: entry.column ?? 0,
       manaUsed: entry.manaUsed,
-      text: traceLine(entry),
+      text: rendered.textFor(entry),
     })) : null,
   }
   return JSON.stringify(body, null, 2) + '\n'

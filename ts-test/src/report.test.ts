@@ -1,4 +1,7 @@
 import { expect } from 'chai'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { kernelApi } from '@daemonarium/kernel'
 import { encodeMonitorFrame, parseMonitorFrames } from '@daemonarium/replay'
 import type { DecodedFrame, RecordingDump } from '@daemonarium/replay'
@@ -170,6 +173,79 @@ describe('formatReport', () => {
     }
     expect(json.trace[0]).to.include({ file: '/tmp/src/calc.c', line: 11, column: 3 })
     expect(json.trace[0]!.text).to.equal('trace: fn=calc block=block calc.c:11')
+  })
+
+  it('prints a source file once, then the numbered line text', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'trace-src-'))
+    const calc = path.join(root, 'src', 'calc.c')
+    const other = path.join(root, 'src', 'other.cpp')
+    const missing = path.join(root, 'missing.c')
+    try {
+      mkdirSync(path.dirname(calc), { recursive: true })
+      const body = [
+        'int calc(int n) {',
+        '  int acc = 0;',
+      ]
+      while (body.length < 11) body.push(`pad ${body.length + 1}`)
+      body.push('  return acc;')
+      writeFileSync(calc, `${body.join('\n')}\n`)
+      writeFileSync(other, 'void other() {}\n')
+      const located = (
+        file: string,
+        line: number,
+        frameIndex: number,
+        functionName = 'calc'
+      ) => ({
+        frameIndex,
+        locId: line,
+        functionName,
+        blockName: 'block',
+        instructionOffset: 0,
+        file,
+        line,
+        column: 1,
+        manaUsed: 1,
+      })
+      const report = input({
+        frames: [
+          frame('process_data_event', 'stimulus'),
+          frame('process_data_event', 'stimulus'),
+        ],
+        state: { index: 2, expectMatches: 0, stopped: true },
+        trace: [
+          located(calc, 2, 0),
+          located(calc, 12, 0),
+          located(other, 1, 0, 'other'),
+          located(missing, 4, 0),
+          located(calc, 2, 1),
+        ],
+      })
+      const text = formatReport(report)
+      const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+      const rel = (file: string) => path.relative(process.cwd(), file).split(path.sep).join('/')
+      expect(timeline.split('\n')).to.deep.equal([
+        '[0] stimulus process_data_event sock=0',
+        `  source: ${rel(calc)}`,
+        '   2    int acc = 0;',
+        '  12    return acc;',
+        `  source: ${rel(other)}`,
+        '   1  void other() {}',
+        '  trace: fn=calc block=block missing.c:4',
+        '[1] stimulus process_data_event sock=0',
+        `  source: ${rel(calc)}`,
+        '   2    int acc = 0;',
+      ])
+      const json = JSON.parse(formatReportJson(report)) as { trace: { text: string }[] }
+      expect(json.trace.map((entry) => entry.text)).to.deep.equal([
+        ' 2    int acc = 0;',
+        '12    return acc;',
+        ' 1  void other() {}',
+        'trace: fn=calc block=block missing.c:4',
+        ' 2    int acc = 0;',
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('omits startup traces and counts them once', () => {

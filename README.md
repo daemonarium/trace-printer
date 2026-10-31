@@ -6,7 +6,9 @@ the output can be fed to an AI assistant during development.
 
 Status: **Phase 2 source lines shipped**. `--trace` prints
 `trace: fn=<name> block=<name>` for each data frame and leaves startup out.
-A module with DWARF appends ` <file>:<line>`. A release module stays on
+When the source file is on disk, the trace prints `source: <relative path>`
+once for that file and then the line number with the source text. A missing
+file keeps ` <file>:<line>` on the trace line. A release module stays on
 `fn` / `block`. Design:
 [`PRD.md`](./PRD.md). Checklist: [`TODO.md`](./TODO.md).
 
@@ -54,9 +56,16 @@ npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace -
 (`daemonarium/kernel/wasm-determinism/build/wasmDeterminism`). It instruments
 `dump.code` in memory (stdin/stdout) with both `waos.waos_use_mana` and
 `waos.waos_trace`, then prints a block line under the data frame that was
-running. A block with a source line prints
-`trace: fn=calc block=block calc.c:11`. A block with no DWARF stays
-`trace: fn=5467 block=#2`. With no further selector, startup
+running. A block whose source file is on disk prints the path once, then
+the line:
+
+```text
+  source: path/to/calc.c
+    11  return acc;
+```
+
+A missing file stays `trace: fn=calc block=block calc.c:11`. A block with
+no DWARF stays `trace: fn=5467 block=#2`. With no further selector, startup
 (`_initialize` / `start`, `frameIndex` -1) is left out and every monitor
 frame is included. The `trace:` section counts printed block entries and
 omitted startup. `--trace-startup`, `--trace-frame`, and `--trace-request`

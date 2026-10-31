@@ -109,9 +109,13 @@ the original expression, not the address of the inserted `call $wad__trace`
 or `call $wad__useGas` (`llvm-objdump -l` smears a neighboring line onto
 those calls).
 
-The printer keeps `trace: fn=<name> block=<name>` and, when `line` is
-greater than 0, appends ` <file>:<line>` using the file's basename. A module
-with no DWARF leaves `line` at 0, so the line stays `fn` / `block`.
+The printer keeps `trace: fn=<name> block=<name>`. When the source file
+from the loc map is readable, it prints `source: <path relative to the
+working directory>` the first time that file appears under a frame, and
+again when the file changes. The following lines are the line number,
+padded to the widest printed line, and the source text. A missing file
+keeps ` <basename>:<line>` on the trace line. A module with no DWARF
+leaves `line` at 0, so the line stays `fn` / `block`.
 
 ### Phase 3 — Variable values
 
