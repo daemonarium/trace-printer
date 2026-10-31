@@ -69,7 +69,7 @@ export async function main(argv: string[]): Promise<number> {
     : loadWaosrec(new Uint8Array(readFileSync(args.path)), registry)
 
   if (args.trace) {
-    dump.code = instrumentTrace(dump.code)
+    dump.code = instrumentTrace(dump.code, args.traceLines)
   }
   const locMap = args.trace ? readTraceLocMap(dump.code) : undefined
 

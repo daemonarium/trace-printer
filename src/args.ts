@@ -15,6 +15,7 @@ export interface CliArgs {
   registry?: string
   format: ReportFormat
   trace: boolean
+  traceLines: boolean
   traceSelection: TraceSelection
 }
 
@@ -28,10 +29,12 @@ export class CliUsageError extends Error {
 export function usage(): string {
   return [
     'Usage: trace-printer <recording.waosrec | session-dir> [--registry <rpc_description.bin>] [--format text|json] [--trace]',
-    '         [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
+    '         [--trace-lines] [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
     '',
     'Replays a recording and prints the event timeline.',
     '--trace instruments the module and prints the function/block trace.',
+    '--trace-lines also traces each is_stmt source line inside a block. It requires --trace.',
+    'A module with no DWARF gets no extra calls.',
     'With no further selector, every monitor frame is included and startup is omitted.',
     '--trace-startup prints calls during _initialize / start.',
     '--trace-frame selects monitor frames. 4 is one frame, 1:4 is a range,',
@@ -57,6 +60,7 @@ export function parseArgs(argv: string[]): CliArgs {
   let registry: string | undefined
   let format: ReportFormat = 'text'
   let trace = false
+  let traceLines = false
   const traceSelection = emptyTraceSelection()
 
   for (let i = 0; i < argv.length; i++) {
@@ -66,6 +70,10 @@ export function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === '--trace') {
       trace = true
+      continue
+    }
+    if (arg === '--trace-lines') {
+      traceLines = true
       continue
     }
     if (arg === '--trace-startup') {
@@ -106,10 +114,10 @@ export function parseArgs(argv: string[]): CliArgs {
   }
 
   if (!path) throw new CliUsageError('missing recording path')
-  if (!trace && !isDefaultSelection(traceSelection)) {
-    throw new CliUsageError('--trace-startup, --trace-frame, and --trace-request require --trace')
+  if (!trace && (traceLines || !isDefaultSelection(traceSelection))) {
+    throw new CliUsageError('--trace-lines, --trace-startup, --trace-frame, and --trace-request require --trace')
   }
-  return { path, registry, format, trace, traceSelection }
+  return { path, registry, format, trace, traceLines, traceSelection }
 }
 
 function optionValue(

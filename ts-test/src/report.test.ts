@@ -556,6 +556,7 @@ describe('parseArgs', () => {
   it('accepts --trace', () => {
     const args = parseArgs(['rec.waosrec', '--trace'])
     expect(args.trace).to.equal(true)
+    expect(args.traceLines).to.equal(false)
     expect(args.traceSelection.startup).to.equal(false)
     expect(args.traceSelection.frames).to.have.length(0)
     expect(args.traceSelection.requests).to.have.length(0)
@@ -577,6 +578,7 @@ describe('parseArgs', () => {
   })
 
   it('rejects a trace selector without --trace', () => {
+    expect(() => parseArgs(['rec.waosrec', '--trace-lines'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-frame=1'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-frame='])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-request=nope'])).to.throw(CliUsageError)

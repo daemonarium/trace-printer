@@ -246,6 +246,18 @@ cut is a label, not a shorter log. Phase 2 appends `file:line` on the
 same block entries. Every `process_data_event` frame is printed, including
 `ok()` in front of `boom()`.
 
+`--trace-lines` is the opt-in denser mode. Gas stays per block. Before a
+leaf whose covering `.debug_line` row belongs to an `is_stmt` line
+different from the previous inserted line, the injector adds another void
+`call $wad__trace`. On `tests/fixtures/calc.c` (`clang -g -O0`): the module
+is 1298 bytes, 2181 after the block trace plus gas, and 2741 with
+`--trace-lines`. The loc map grows from 4 entries to 9, and one `calc(4)`
+run makes 11 trace calls in block mode and 20 in line mode. The `calc.c`
+lines in that map are 1, 2, 3, 4, 5, and 8, so `acc += i` and `return`
+have their own entries. A module with no DWARF gets zero extra calls:
+`dbg_echo` and `dbg_fail` keep the same loc-map length, the same printed
+count, and exits 0 and 2.
+
 ### 4.5 Reuse, do not fork, the replay runtime
 
 `ReplayRuntime` and `ReplayHost` in
@@ -280,9 +292,16 @@ Ordered cheapest first. Each de-risks one unknown.
    the second copy of the log, and keeps every data frame. One `echo` data
    frame is 2225 block entries, so a frame window is not enough. Phase 2
    labels those entries with `file:line`.
+6. **Source-line trace density.** Done. `--trace-lines` requires `--trace`.
+   It inserts a void trace call before each `is_stmt` whose line differs
+   from the previous inserted line. Gas stays per block, so mana and OUT
+   bytes stay the same. A module with no line table gets no extra calls,
+   and `--trace-lines` on a release module matches `--trace`. Numbers are
+   in §4.4.
 
-Experiments 1-2 can run in parallel. Experiments 3-5 are sequential and
-build on the tracer from experiment 3.
+Experiments 1-2 can run in parallel. Experiments 3-6 are sequential and
+build on the tracer from experiment 3. Experiment 6 is opt-in; the default
+print stays per block.
 
 ---
 

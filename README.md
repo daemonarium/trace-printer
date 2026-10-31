@@ -47,6 +47,7 @@ npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --format 
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-startup
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-request=1
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-lines
 ```
 
 `--trace` needs a built `wasmDeterminism` binary
@@ -60,7 +61,9 @@ running. A block with a source line prints
 frame is included. The `trace:` section counts printed block entries and
 omitted startup. `--trace-startup`, `--trace-frame`, and `--trace-request`
 replace that default and can be combined. `--trace-request=1` is the data
-frame that handled RPC request `#1`.
+frame that handled RPC request `#1`. `--trace-lines` adds a call where an
+`is_stmt` source line changes inside a block. A release module has no line
+table, so that flag adds nothing.
 
 `--registry` overrides the default meta registry
 (`module-debugger/fixtures/waosrec.rpc_description.bin`). That blob describes
@@ -168,6 +171,9 @@ criterion is met.
   C++ interpreter / stepper (decided after Phase 2)
 - [ ] **10. Polish** — usage, exit codes, `--trace`, and the tests are in
   place. `--no-trace` and `--trace-window N` are still open
+- [x] **11. Experiment 6 — Line-dense trace** — opt-in `--trace-lines`.
+  A `-g` module records each `is_stmt` line (`acc += i`, `return`). A
+  release module matches `--trace` (`PRD.md` §4.4)
 
 ## Phasing summary
 

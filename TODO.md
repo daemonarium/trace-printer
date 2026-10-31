@@ -124,6 +124,26 @@ holds; volume numbers are recorded for experiment 5.
 
 ---
 
+## 6.1 Experiment 6 — Source-line trace density
+
+- [x] `TraceInjector::run` takes `lineDense`. An `is_stmt` whose line
+  differs from the previous inserted line gets its own void trace call.
+  Gas stays per block. A module with no DWARF gets no extra calls
+- [x] `--trace-lines` is wired through `wasmDeterminism`, `instrument.ts`,
+  and the trace-printer CLI, and it requires `--trace`
+- [x] `testLineDenseMode`: a new line is recorded, the same line is not,
+  and a module with no locations stays at one entry. `ctest` passes
+- [x] `traceDwarf.test.ts` on `calc.c`: `--trace-lines` records lines
+  1, 2, 3, 4, 5, and 8. Block-only still misses 5 and 8
+- [x] `dbg_echo` and `dbg_fail` with `--trace-lines` keep the loc-map
+  length, the printed count, and exits 0 and 2. `calc.c` sizes and call
+  counts are in `PRD.md` §4.4
+
+**Done when:** a `-g` module records `is_stmt` lines inside a block, and a
+release module matches `--trace`.
+
+---
+
 ## 7. Phase 1 — Function / position trace
 
 - [x] `TraceInjector` produces a stable `locId` per function / basic block

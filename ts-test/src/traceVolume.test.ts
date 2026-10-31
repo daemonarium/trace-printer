@@ -257,11 +257,12 @@ async function measure(label: string, wasmName: string, calls: { member: string;
     recorded.push({ request, reply })
   }
 
-  const root = await writeSession(label, code, snapshot, monitorEvents(recorded))
-  try {
-    const sessionRegistry = loadTypeRegistryFromBytes(new Uint8Array(await readFile(REGISTRY)))
-    const dump = await loadSessionDir(root, sessionRegistry)
-    dump.code = instrumentTrace(dump.code)
+    const root = await writeSession(label, code, snapshot, monitorEvents(recorded))
+    try {
+      const sessionRegistry = loadTypeRegistryFromBytes(new Uint8Array(await readFile(REGISTRY)))
+      const dump = await loadSessionDir(root, sessionRegistry)
+      const originalCode = dump.code
+      dump.code = instrumentTrace(originalCode)
     const locMap = readTraceLocMap(dump.code)
     const byId = new Map((locMap?.entries ?? []).map((entry) => [entry.locId, entry]))
     const runtime = await ReplayRuntime.create(dump, { trace: { module: 'waos', name: 'waos_trace' } })
@@ -292,6 +293,12 @@ async function measure(label: string, wasmName: string, calls: { member: string;
       expect(trapped, table).to.equal(false)
       expect(cli.status, cli.stderr.slice(0, 500)).to.equal(0)
     }
+    const denseMap = readTraceLocMap(instrumentTrace(originalCode, true))
+    expect(denseMap?.entries.length, `${label} --trace-lines added calls without DWARF`).to.equal(locMap?.entries.length)
+    const lineCli = runCli([root, '--trace', '--trace-lines'])
+    expect(lineCli.status, lineCli.stderr.slice(0, 500)).to.equal(cli.status)
+    const printed = (text: string) => text.match(/printed: (\d+)/)?.[1]
+    expect(printed(lineCli.stdout), `${label} --trace-lines print`).to.equal(printed(cli.stdout))
   } finally {
     await rm(root, { recursive: true, force: true })
   }
