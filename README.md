@@ -19,6 +19,7 @@ Related:
 - Replay runtime: [`@daemonarium/replay`](../replay/)
 - Recording format: [module-debugger `RECORDING_DEBUGGER.md`](../module-debugger/RECORDING_DEBUGGER.md)
 - Binaryen injection pattern: [wasm-determinism `use-gas-injector.cpp`](../../kernel/wasm-determinism/src/use-gas-injector.cpp)
+- Agent procedure for reading a recording: [trace-printer skill](../../../.cursor/skills/trace-printer/SKILL.md)
 
 ---
 
