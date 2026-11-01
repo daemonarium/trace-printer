@@ -37,6 +37,8 @@ const DW_AT_ENCODING = 0x3e
 const DW_AT_FRAME_BASE = 0x40
 const DW_AT_LINKAGE_NAME = 0x6e
 const DW_AT_VIRTUALITY = 0x4c
+const DW_AT_DECLARATION = 0x3c
+const DW_AT_DECL_LINE = 0x3b
 
 const DW_FORM_ADDR = 0x01
 const DW_FORM_BLOCK2 = 0x03
@@ -117,6 +119,8 @@ export interface DwarfArrayType {
 export interface DwarfTypedefType {
   kind: 'typedef'
   type: number
+  /** Set for a named typedef. Absent for const, volatile, and restrict. */
+  name?: string
 }
 
 export type DwarfType = DwarfBaseType | DwarfPointerType | DwarfStructType | DwarfArrayType | DwarfTypedefType
@@ -130,6 +134,10 @@ export interface DwarfVar {
   name: string
   type: number
   loc: WasmLocation
+  /** Formal index. Wasm local i holds the argument at function entry. */
+  paramIndex?: number
+  /** DW_AT_decl_line. A snapshot from an earlier line is not printed. */
+  declLine?: number
 }
 
 export interface DwarfFormal {
@@ -462,6 +470,13 @@ function attrRef(die: Die, attr: number): number | undefined {
   return die.attrs.get(attr)?.ref
 }
 
+function isDeclaration(die: Die): boolean {
+  const attr = die.attrs.get(DW_AT_DECLARATION)
+  if (!attr) return false
+  if (attr.flag) return true
+  return (attr.num ?? 0) !== 0
+}
+
 function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubprogram | undefined): void {
   if (die.tag === DW_TAG_BASE) {
     info.types.set(die.offset, {
@@ -532,10 +547,15 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
     return
   }
   if (WRAPPER_TAGS.has(die.tag)) {
-    info.types.set(die.offset, { kind: 'typedef', type: attrRef(die, DW_AT_TYPE) ?? 0 })
+    const name = attrStr(die, DW_AT_NAME)
+    const record: DwarfTypedefType = { kind: 'typedef', type: attrRef(die, DW_AT_TYPE) ?? 0 }
+    if (name) record.name = name
+    info.types.set(die.offset, record)
     return
   }
   if (die.tag === DW_TAG_SUBPROGRAM) {
+    // A header declaration has no locations and must not hide the definition.
+    if (isDeclaration(die)) return
     const name = attrStr(die, DW_AT_NAME)
     const linkage = attrStr(die, DW_AT_LINKAGE_NAME)
     const frame = parseLocation(die.attrs.get(DW_AT_FRAME_BASE)?.bytes)
@@ -560,7 +580,13 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
   if ((die.tag === DW_TAG_FORMAL || die.tag === DW_TAG_VARIABLE) && sub) {
     const loc = parseLocation(die.attrs.get(DW_AT_LOCATION)?.bytes)
     const name = attrStr(die, DW_AT_NAME)
-    if (loc && name) sub.vars.push({ name, type: attrRef(die, DW_AT_TYPE) ?? 0, loc })
+    if (loc && name) {
+      const variable: DwarfVar = { name, type: attrRef(die, DW_AT_TYPE) ?? 0, loc }
+      if (die.tag === DW_TAG_FORMAL) variable.paramIndex = (sub.formals?.length ?? 1) - 1
+      const declLine = attrNum(die, DW_AT_DECL_LINE)
+      if (declLine) variable.declLine = declLine
+      sub.vars.push(variable)
+    }
     return
   }
   if (die.tag === DW_TAG_LEXICAL || die.tag === DW_TAG_COMPILE_UNIT || die.tag === DW_TAG_NAMESPACE) {
@@ -1016,6 +1042,35 @@ function trailingSignature(name: string): { prefix: string; params: string } | u
   return undefined
 }
 
+/** Loc-map parameter text and formal spellings share one shape. */
+function normalizeParams(text: string): string {
+  if (text === 'void') return ''
+  const parts = text.split(',').map((part) => part.trim()).filter((part) => part.length > 0)
+  const out: string[] = []
+  for (let part of parts) {
+    part = part.replace(/\s*=\s.*$/, '')
+    for (;;) {
+      const match = /^(const |volatile |restrict )(.*)$/.exec(part)
+      if (!match) break
+      part = match[2] ?? ''
+    }
+    part = part.replace(/^std::__2::/, '').replace(/^std::/, '')
+    if (part.length > 0) out.push(part)
+  }
+  return out.join(', ')
+}
+
+function sameParams(formal: string, fromName: string): boolean {
+  const normalized = normalizeParams(fromName)
+  if (formal === normalized) return true
+  // `int x = 0` keeps the parameter name after the default is cut.
+  const dropped = normalized
+    .split(', ')
+    .map((part) => part.replace(/ [A-Za-z_][A-Za-z0-9_]*$/, ''))
+    .join(', ')
+  return formal === dropped
+}
+
 function subsNamed(info: DwarfInfo, name: string): DwarfSubprogram[] {
   if (info.byName) return info.byName.get(name) ?? []
   const one = info.subs.get(name)
@@ -1027,42 +1082,69 @@ function typeSpell(info: DwarfInfo, typeRef: number, seen = new Set<number>()): 
   seen.add(typeRef)
   const type = info.types.get(typeRef)
   if (!type) return '?'
-  if (type.kind === 'typedef') return typeSpell(info, type.type, seen)
+  if (type.kind === 'typedef') {
+    // const, volatile, and restrict are unnamed wrappers. A named typedef keeps its name.
+    if (!type.name) return typeSpell(info, type.type, seen)
+    return type.name
+  }
   if (type.kind === 'base') return type.name || '?'
-  if (type.kind === 'pointer') return `${typeSpell(info, type.type, seen)}*`
+  if (type.kind === 'pointer') {
+    // A pointer with no target type is void*.
+    const pointee = type.type === 0 ? 'void' : typeSpell(info, type.type, seen)
+    return `${pointee}*`
+  }
   if (type.kind === 'struct') return type.name || '?'
-  if (type.kind === 'array') return `${typeSpell(info, type.element, seen)}[${type.count}]`
+  // A parameter array decays to a pointer.
+  if (type.kind === 'array') return `${typeSpell(info, type.element, seen)}*`
   return '?'
 }
 
 function formalText(info: DwarfInfo, sub: DwarfSubprogram): string {
-  return (sub.formals ?? []).map((formal) => typeSpell(info, formal.type)).join(', ')
+  return normalizeParams((sub.formals ?? []).map((formal) => typeSpell(info, formal.type)).join(', '))
 }
 
 function matchPlain(info: DwarfInfo, plain: string): DwarfSubprogram | undefined {
   const signature = trailingSignature(plain)
   if (signature) {
-    const list = subsNamed(info, signature.prefix)
+    let list = subsNamed(info, signature.prefix)
+    if (list.length === 0) {
+      const angle = signature.prefix.lastIndexOf('<')
+      if (angle > 0) list = subsNamed(info, signature.prefix.slice(0, angle))
+    }
     if (list.length === 1) return list[0]
     if (list.length === 0) return undefined
-    const matched = list.filter((sub) => formalText(info, sub) === signature.params)
+    const matched = list.filter((sub) => sameParams(formalText(info, sub), signature.params))
     return matched.length === 1 ? matched[0] : undefined
   }
   return info.subs.get(plain)
 }
 
+const findCache = new WeakMap<DwarfInfo, Map<string, DwarfSubprogram | undefined>>()
+
 /**
  * Loc-map name to the DWARF subprogram. Escapes come off first. A trailing
  * `(...)` selects one DW_AT_name, and overloads need the same formal types.
- * No matching overload returns nothing.
+ * No matching overload returns nothing. The result is cached per module.
  */
-export function findSubprogram(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {
+function findSubprogramUncached(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {
   const plain = unescapeWasmName(functionName)
   const found = matchPlain(info, plain)
   if (found) return found
   const stripped = stripDedup(plain)
   if (!stripped || stripped === plain) return undefined
   return matchPlain(info, stripped)
+}
+
+export function findSubprogram(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {
+  let cache = findCache.get(info)
+  if (!cache) {
+    cache = new Map()
+    findCache.set(info, cache)
+  }
+  if (cache.has(functionName)) return cache.get(functionName)
+  const result = findSubprogramUncached(info, functionName)
+  cache.set(functionName, result)
+  return result
 }
 
 /**

@@ -200,7 +200,12 @@ a release-built fixture falls back to function / block ids.
   cycle at depth 4
 - [x] Loc-map `\xx` names join DWARF (`run\28\29` → `run`). An overload
   whose formal types do not match gets no plan. `fn=` prints the
-  unescaped name
+  unescaped name. Signatures are normalized (const, void, a default
+  argument, a template, and a typedef). Declarations are skipped, a
+  `void*` parameter matches, and the wasm local is used only on the first
+  trace of the call. A variable is not printed before its declaration, and
+  a snapshot change without a store is printed on the previous line.
+  A pointer to a base type stays the address
 - [x] `containerOf` matches the outer template. `vector<string>` is a
   vector of 12-byte elements. A short string element prints from those
   bytes

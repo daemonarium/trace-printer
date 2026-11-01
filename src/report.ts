@@ -17,6 +17,7 @@ import {
   typeByteSize,
   unescapeWasmName,
   type DwarfInfo,
+  type DwarfSubprogram,
   type DwarfType,
   type DwarfVar,
 } from './dwarfReader.js'
@@ -87,6 +88,8 @@ export interface VariablePrint {
   value: string
   /** Structured form used to diff struct fields. Omitted from JSON. */
   node?: ValueNode
+  /** DW_AT_decl_line. Omitted from JSON. */
+  declLine?: number
 }
 
 export interface ReportInput {
@@ -580,7 +583,26 @@ export function renderValue(
   return formatNode(renderNode(info, typeRef, bytes, follow, depth))
 }
 
-function namedVariables(info: DwarfInfo, entry: TraceReportEntry): VariablePrint[] {
+function pointedFollow(info: DwarfInfo, variable: DwarfVar, follow: Uint8Array | undefined): Uint8Array | undefined {
+  if (!follow || follow.length === 0) return undefined
+  const type = unwrapType(info, variable.type)
+  if (type?.kind !== 'pointer') return follow
+  // A char behind the pointer is not a new value of the pointer.
+  const pointee = unwrapType(info, type.type)
+  if (pointee?.kind === 'base') return undefined
+  return follow
+}
+
+function parameterLocal(entry: TraceReportEntry, variable: DwarfVar): TraceLocalPrint | undefined {
+  if (variable.paramIndex === undefined) return undefined
+  let found: TraceLocalPrint | undefined
+  for (const local of entry.locals ?? []) {
+    if (local.localIndex === variable.paramIndex) found = local
+  }
+  return found
+}
+
+function namedVariables(info: DwarfInfo, entry: TraceReportEntry, firstTrace: boolean): VariablePrint[] {
   const sub = findSubprogram(info, entry.functionName)
   if (!sub || sub.vars.length === 0) return []
   const prints: VariablePrint[] = []
@@ -599,14 +621,22 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry): VariablePrint
       type: typeLabel(info, variable.type),
       value: formatNode(node),
       node,
+      declLine: variable.declLine,
     })
   }
   for (const variable of sub.vars) {
     if (variable.loc.kind === 'fbreg') {
+      // The entry local is the argument. A later line reads the frame slot.
+      const param = firstTrace ? parameterLocal(entry, variable) : undefined
+      if (param) {
+        const size = typeByteSize(info, variable.type) || 4
+        push(variable, bitsToBytes(param.bits, size))
+        continue
+      }
       for (const read of entry.memory ?? []) {
         if (read.post) continue
         if (read.offset === variable.loc.offset) {
-          push(variable, read.bytes, read.follow, read.image, read.truncated, expandViewOf(read))
+          push(variable, read.bytes, pointedFollow(info, variable, read.follow), read.image, read.truncated, expandViewOf(read))
         }
       }
     } else if (variable.loc.kind === 'local') {
@@ -624,14 +654,16 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry): VariablePrint
   return prints
 }
 
+function localVariable(local: TraceLocalPrint): VariablePrint {
+  const text = formatLocalValue(local)
+  const value = text.slice(text.lastIndexOf(' ') + 1)
+  const type = text.includes(' i32 ') ? 'i32' : text.includes(' i64 ') ? 'i64' : text.includes(' f32 ') ? 'f32' : text.includes(' f64 ') ? 'f64' : 'i64'
+  return { name: `local ${local.localIndex}`, type, value }
+}
+
 function fallbackVariables(entry: TraceReportEntry): VariablePrint[] {
   const prints: VariablePrint[] = []
-  for (const local of entry.locals ?? []) {
-    const text = formatLocalValue(local)
-    const value = text.slice(text.lastIndexOf(' ') + 1)
-    const type = text.includes(' i32 ') ? 'i32' : text.includes(' i64 ') ? 'i64' : text.includes(' f32 ') ? 'f32' : text.includes(' f64 ') ? 'f64' : 'i64'
-    prints.push({ name: `local ${local.localIndex}`, type, value })
-  }
+  for (const local of entry.locals ?? []) prints.push(localVariable(local))
   for (const global of entry.globals ?? []) {
     const text = formatGlobalValue(global)
     const value = text.slice(text.lastIndexOf(' ') + 1)
@@ -641,9 +673,33 @@ function fallbackVariables(entry: TraceReportEntry): VariablePrint[] {
   return prints
 }
 
-export function variablePrints(entry: TraceReportEntry, dwarf: DwarfInfo | undefined): VariablePrint[] {
+function unclaimedFormals(entry: TraceReportEntry, sub: DwarfSubprogram): VariablePrint[] {
+  const count = sub.formals?.length ?? 0
+  if (count === 0) return []
+  const claimed = new Set<number>()
+  for (const variable of sub.vars) {
+    if (variable.paramIndex !== undefined) claimed.add(variable.paramIndex)
+  }
+  const latest = new Map<number, TraceLocalPrint>()
+  for (const local of entry.locals ?? []) {
+    if (local.localIndex >= count || claimed.has(local.localIndex)) continue
+    latest.set(local.localIndex, local)
+  }
+  const prints: VariablePrint[] = []
+  for (const index of [...latest.keys()].sort((left, right) => left - right)) {
+    const local = latest.get(index)
+    if (local) prints.push(localVariable(local))
+  }
+  return prints
+}
+
+export function variablePrints(
+  entry: TraceReportEntry,
+  dwarf: DwarfInfo | undefined,
+  firstTrace = false
+): VariablePrint[] {
   const sub = dwarf ? findSubprogram(dwarf, entry.functionName) : undefined
-  if (sub && sub.vars.length > 0) return namedVariables(dwarf!, entry)
+  if (sub && sub.vars.length > 0) return [...namedVariables(dwarf!, entry, firstTrace), ...unclaimedFormals(entry, sub)]
   return fallbackVariables(entry)
 }
 
@@ -671,6 +727,9 @@ interface CallFrame {
   opened: boolean
   /** Last full value printed. `true` means a store already named this variable. */
   seen: Map<string, string | true>
+  /** Previous trace piece of this call. Still mutable until the frame is flushed. */
+  previous?: TracePiece
+  previousLine?: number
 }
 
 interface CallStack {
@@ -748,19 +807,35 @@ function isBlankContainer(variable: VariablePrint): boolean {
   return false
 }
 
+function beforeDeclaration(variable: VariablePrint, line: number): boolean {
+  return variable.declLine !== undefined && line > 0 && line < variable.declLine
+}
+
 function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack: CallStack): VariablePrint[] {
   const frame = activeCall(stack, entry)
   const writes = storePrints(entry)
   const written = new Set((entry.stores ?? []).map((store) => store.name))
   for (const name of written) frame.seen.set(name, true)
   const shown = [...writes]
-  // A callee can change the bytes without a store in this function. Print the new value once.
+  // A callee can change the bytes without a store in this function.
   for (const variable of vars) {
     const previous = frame.seen.get(variable.name)
     if (previous === true || previous === variable.value) continue
     if (previous === undefined && isBlankContainer(variable)) continue
-    shown.push(variable)
     frame.seen.set(variable.name, variable.value)
+    // The slot is not live yet. Remember the bytes so a later change can move.
+    if (beforeDeclaration(variable, entry.line)) continue
+    if (previous === undefined) {
+      shown.push(variable)
+      continue
+    }
+    const target = frame.previous
+    const targetEarly = target ? beforeDeclaration(variable, frame.previousLine ?? 0) : true
+    if (target && !targetEarly) {
+      target.vars.push(variable)
+      continue
+    }
+    shown.push(variable)
   }
   frame.opened = true
   return shown
@@ -858,28 +933,36 @@ function renderTrace(input: ReportInput): RenderedTrace {
   const flush = () => {
     writePieces(lines, pieces)
     pieces = []
+    for (const frame of calls.frames) frame.previous = undefined
   }
 
   const emit = (entry: TraceReportEntry, indent: string) => {
     if (input.traceChanged) promoteContainerPosts(entry, input.dwarf)
-    const vars = variablePrints(entry, input.dwarf)
+    const frame = activeCall(calls, entry)
+    const vars = variablePrints(entry, input.dwarf, !frame.opened)
     variables.set(entry, vars)
     const shown = input.traceChanged ? changedFromStores(entry, vars, calls) : vars
+    if (!input.traceChanged) frame.opened = true
     const hit = sources.lookup(entry.file, entry.line)
+    let piece: TracePiece
     if (!hit) {
       run.absolute = undefined
       const text = traceLine(entry)
       texts.set(entry, text)
-      pieces.push({ kind: 'trace', text: `${indent}${text}`, vars: shown })
-      return
+      piece = { kind: 'trace', text: `${indent}${text}`, vars: shown }
+    } else {
+      if (run.absolute !== hit.absolute) {
+        pieces.push({ kind: 'note', text: `${indent}source: ${hit.relative}`, vars: [] })
+        run.absolute = hit.absolute
+      }
+      const text = sourceCodeLine(entry.line, hit.text, width)
+      texts.set(entry, text)
+      // One space past `source:`, so the file note is the leftmost line.
+      piece = { kind: 'trace', text: `${indent} ${text}`, vars: shown }
     }
-    if (run.absolute !== hit.absolute) {
-      pieces.push({ kind: 'note', text: `${indent}source: ${hit.relative}`, vars: [] })
-      run.absolute = hit.absolute
-    }
-    const text = sourceCodeLine(entry.line, hit.text, width)
-    texts.set(entry, text)
-    pieces.push({ kind: 'trace', text: `${indent}${text}`, vars: shown })
+    pieces.push(piece)
+    frame.previous = piece
+    frame.previousLine = entry.line
   }
 
   for (const entry of printed) {

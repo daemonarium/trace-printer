@@ -65,7 +65,7 @@ the line:
 
 ```text
   source: path/to/calc.c
-    11  return acc;
+     11  return acc;
 ```
 
 A missing file stays `trace: fn=calc block=block calc.c:11`. A block with
@@ -82,9 +82,9 @@ variables that live in the frame:
 
 ```text
   source: daemonarium/kernel/wasm-determinism/tests/fixtures/calc.c
-  5        acc += i;                  n = 4, acc = 0, i = 2
-  3    for (int i = 0; i < n; i++) {  n = 4, acc = 2, i = 2
-  8    return acc;                    n = 4, acc = 2, i = 4
+   5        acc += i;                  n = 4, acc = 0, i = 2
+   3    for (int i = 0; i < n; i++) {  n = 4, acc = 2, i = 2
+   8    return acc;                    n = 4, acc = 2, i = 4
 ```
 
 Up to eight short values sit on the right of the line, in one column.
@@ -100,17 +100,17 @@ from the low bytes of that store.
 
 ```text
   source: daemonarium/kernel/wasm-determinism/tests/fixtures/struct.c
-  12    p.x = 5;                   p.x = 5
-  13    p.y = 7;                   p.y = 7
-  14    return read(&p);
-   6  int read(struct Point* p) {  p = { x: 5, y: 7 }
-   7    return p->x;
+   12    p.x = 5;                   p.x = 5
+   13    p.y = 7;                   p.y = 7
+   14    return read(&p);
+    6  int read(struct Point* p) {  p = { x: 5, y: 7 }
+    7    return p->x;
 ```
 
 Emscripten libc++ `std::string` and `std::vector<int>` print as values, for example `v = [1, 2, 4]`.
 
 ```text
-  75    fill(v);                       v = [1, 2, 4]
+   75    fill(v);                       v = [1, 2, 4]
 ```
 
 `std::map` and `std::unordered_map` print `{1: 2, 3: 4}`. `std::set` prints `[1, 2, 4]`.

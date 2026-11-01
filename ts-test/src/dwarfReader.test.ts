@@ -201,6 +201,88 @@ describe('dwarf reader', function () {
     expect(memoryPlanFor(info, [{ locId: 2, functionName: 'run\\28\\29' }]).size).to.equal(1)
   })
 
+  describe('findSubprogram normalization', () => {
+    function signatureInfo() {
+      const byVoid: DwarfSubprogram = { name: 'f', vars: [], formals: [] }
+      const byInt: DwarfSubprogram = { name: 'f', vars: [], formals: [{ type: 2 }] }
+      const opnew: DwarfSubprogram = { name: 'operator new', vars: [], formals: [{ type: 3 }] }
+      const info: DwarfInfo = {
+        types: new Map([
+          [1, { kind: 'base', name: 'unsigned long', encoding: 7, byteSize: 4 }],
+          [2, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+          [3, { kind: 'typedef', name: 'size_t', type: 1 }],
+        ]),
+        subs: new Map([
+          ['f', byInt],
+          ['operator new', opnew],
+        ]),
+        byName: new Map([
+          ['f', [byVoid, byInt]],
+          ['operator new', [opnew]],
+        ]),
+      }
+      return { info, byVoid, byInt, opnew }
+    }
+
+    it('strips const from the signature', () => {
+      const { info, byInt } = signatureInfo()
+      expect(findSubprogram(info, 'f\\28const\\20int\\29')).to.equal(byInt)
+    })
+
+    it('treats void as no parameters', () => {
+      const { info, byVoid } = signatureInfo()
+      expect(findSubprogram(info, 'f\\28void\\29')).to.equal(byVoid)
+    })
+
+    it('drops a default argument and the parameter name', () => {
+      const { info, byInt } = signatureInfo()
+      expect(findSubprogram(info, 'f\\28int\\20x\\20=\\200\\29')).to.equal(byInt)
+    })
+
+    it('cuts a template argument list off the function name', () => {
+      const { info, byInt } = signatureInfo()
+      expect(findSubprogram(info, 'f\\3Cint\\3E\\28int\\29')).to.equal(byInt)
+    })
+
+    it('keeps a typedef name and strips a std prefix', () => {
+      const { info, opnew } = signatureInfo()
+      expect(findSubprogram(info, 'operator new\\28std::__2::size_t\\29')).to.equal(opnew)
+    })
+
+    it('attaches nothing when the normalized parameters still miss', () => {
+      const { info } = signatureInfo()
+      expect(findSubprogram(info, 'f\\28nope\\29')).to.equal(undefined)
+    })
+
+    it('returns the same subprogram from the cache', () => {
+      const { info } = signatureInfo()
+      expect(findSubprogram(info, 'f\\28int\\29')).to.equal(findSubprogram(info, 'f\\28int\\29'))
+    })
+
+    it('spells a pointer with no target type as void*', () => {
+      const bare: DwarfSubprogram = { name: 'operator delete', vars: [], formals: [{ type: 4 }] }
+      const sized: DwarfSubprogram = {
+        name: 'operator delete',
+        vars: [],
+        formals: [{ type: 4 }, { type: 1 }],
+      }
+      const info: DwarfInfo = {
+        types: new Map([
+          [1, { kind: 'base', name: 'unsigned long', encoding: 7, byteSize: 4 }],
+          [4, { kind: 'pointer', type: 0, byteSize: 4 }],
+        ]),
+        subs: new Map([['operator delete', sized]]),
+        byName: new Map([['operator delete', [bare, sized]]]),
+      }
+      const matched = 'operator delete\\28void*\\2C\\20unsigned\\20long\\29'
+      const qualified = 'operator delete\\28const\\20void*\\2C\\20unsigned\\20long\\29'
+      expect(findSubprogram(info, matched)).to.equal(sized)
+      expect(findSubprogram(info, qualified)).to.equal(sized)
+      expect(findSubprogram(info, 'operator delete\\28void*\\29')).to.equal(bare)
+      expect(findSubprogram(info, 'operator delete\\28int\\29')).to.equal(undefined)
+    })
+  })
+
   it('treats vector of string as a vector and copies base members', async function () {
     this.timeout(60_000)
     if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(LIBCXXABI)) {
@@ -227,6 +309,10 @@ describe('dwarf reader', function () {
     if (bits?.kind === 'struct') {
       expect(bits.members.map((member) => member.offset)).to.deep.equal([0, 0])
     }
+    const malloc = findSubprogram(info!, 'malloc')
+    expect(malloc?.vars.find((variable) => variable.name === 'size')?.paramIndex).to.equal(0)
+    const deleted = findSubprogram(info!, 'operator delete\\28void*\\2C\\20unsigned\\20long\\29')
+    expect(deleted?.vars.some((variable) => variable.name === 'pointer')).to.equal(true)
   })
 })
 

@@ -443,6 +443,233 @@ describe('formatReport', () => {
     })
   })
 
+  it('reads a parameter from its wasm local and keeps an unnamed formal', () => {
+    const intType = 1
+    const ulong = 2
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const created = {
+      name: 'operator new',
+      frameBase: { kind: 'local' as const, index: 1 },
+      vars: [{ name: 'size', type: ulong, loc: { kind: 'fbreg' as const, offset: 12 }, paramIndex: 0 }],
+      formals: [{ type: ulong }],
+    }
+    const deleted = {
+      name: 'operator delete',
+      vars: [{ name: 'pointer', type: intType, loc: { kind: 'fbreg' as const, offset: 12 }, paramIndex: 0 }],
+      formals: [{ type: intType }, { type: ulong }],
+    }
+    const dwarf = {
+      types: new Map([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+        [ulong, { kind: 'base', name: 'unsigned long', encoding: 7, byteSize: 4 }],
+      ]),
+      subs: new Map([
+        ['operator new', created],
+        ['operator delete', deleted],
+      ]),
+      byName: new Map([
+        ['operator new', [created]],
+        ['operator delete', [deleted]],
+      ]),
+    }
+    const step = (
+      locId: number,
+      functionName: string,
+      locals: { localIndex: number; wasmType: number; bits: bigint }[] | undefined,
+      bytes: Uint8Array
+    ) => ({
+      frameIndex: 0,
+      locId,
+      functionName,
+      blockName: '',
+      instructionOffset: locId,
+      file: '',
+      line: 0,
+      column: 0,
+      manaUsed: 0,
+      locals,
+      memory: [{ offset: 12, bytes }],
+    })
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      trace: [
+        step(1, 'operator new(unsigned long)', [
+          { localIndex: 0, wasmType: 0, bits: 4n },
+          { localIndex: 1, wasmType: 0, bits: 197840n },
+        ], i32(197840)),
+        step(2, 'operator new(unsigned long)', [
+          { localIndex: 0, wasmType: 0, bits: 104n },
+        ], i32(9)),
+        step(3, 'operator delete(void*, unsigned long)', [
+          { localIndex: 0, wasmType: 0, bits: 197856n },
+          { localIndex: 1, wasmType: 0, bits: 4n },
+          { localIndex: 2, wasmType: 0, bits: 197680n },
+        ], i32(0)),
+      ],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('size = 4')
+    expect(text).to.include('size = 9')
+    expect(text).to.not.include('size = 104')
+    expect(text).to.not.include('197840')
+    expect(text).to.include('pointer = 197856')
+    expect(text).to.include('local 1 = i32 4')
+    expect(text).to.not.include('local 0')
+    expect(text).to.not.include('local 2')
+  })
+
+  it('hides a variable until its declaration and keeps a later value', () => {
+    const intType = 1
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const hold = {
+      name: 'hold',
+      vars: [{ name: 'mask', type: intType, loc: { kind: 'fbreg' as const, offset: 0 }, declLine: 22 }],
+      formals: [],
+    }
+    const dwarf = {
+      types: new Map([[intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }]]),
+      subs: new Map([['hold', hold]]),
+    }
+    const step = (locId: number, line: number, value: number) => ({
+      frameIndex: 0,
+      locId,
+      functionName: 'hold',
+      blockName: '',
+      instructionOffset: locId,
+      file: '',
+      line,
+      column: 0,
+      manaUsed: 0,
+      memory: [{ offset: 0, bytes: i32(value) }],
+    })
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      traceChanged: true,
+      trace: [step(1, 20, 197840), step(2, 21, 197764), step(3, 22, 8)],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('mask = 8')
+    expect(text).to.not.include('197840')
+    expect(text).to.not.include('197764')
+  })
+
+  it('moves a snapshot change onto the previous line of the call', () => {
+    const intType = 1
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const hold = {
+      name: 'hold',
+      vars: [{ name: 'n', type: intType, loc: { kind: 'fbreg' as const, offset: 0 } }],
+      formals: [],
+    }
+    const dwarf = {
+      types: new Map([[intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }]]),
+      subs: new Map([['hold', hold]]),
+    }
+    const step = (locId: number, line: number, value: number) => ({
+      frameIndex: 0,
+      locId,
+      functionName: 'hold',
+      blockName: '',
+      instructionOffset: locId,
+      file: '',
+      line,
+      column: 0,
+      manaUsed: 0,
+      memory: [{ offset: 0, bytes: i32(value) }],
+    })
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      traceChanged: true,
+      trace: [step(1, 10, 0), step(2, 11, 7)],
+    })
+    const text = formatReport(report)
+    const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    const traces = timeline.split('\n').filter((line) => line.includes('fn=hold'))
+    expect(traces[0]).to.include('n = 7')
+    expect(traces[1] ?? '').to.not.include('n = 7')
+  })
+
+  it('keeps a char pointer as an address when a later line follows the character', () => {
+    const charType = 1
+    const constChar = 2
+    const pointerType = 3
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setUint32(0, value, true)
+      return bytes
+    }
+    const strlen = {
+      name: 'strlen',
+      frameBase: { kind: 'local' as const, index: 1 },
+      vars: [{
+        name: 's',
+        type: pointerType,
+        loc: { kind: 'fbreg' as const, offset: 12 },
+        paramIndex: 0,
+        declLine: 56,
+      }],
+      formals: [{ type: pointerType }],
+    }
+    const dwarf = {
+      types: new Map([
+        [charType, { kind: 'base', name: 'char', encoding: 6, byteSize: 1 }],
+        [constChar, { kind: 'typedef', type: charType }],
+        [pointerType, { kind: 'pointer', type: constChar, byteSize: 4 }],
+      ]),
+      subs: new Map([['strlen', strlen]]),
+    }
+    const step = (
+      locId: number,
+      line: number,
+      localBits: bigint,
+      slot: number,
+      follow: number
+    ) => ({
+      frameIndex: 0,
+      locId,
+      functionName: 'strlen',
+      blockName: '',
+      instructionOffset: locId,
+      file: '',
+      line,
+      column: 0,
+      manaUsed: 0,
+      locals: [{ localIndex: 0, wasmType: 0, bits: localBits }],
+      memory: [{ offset: 12, bytes: i32(slot), follow: Uint8Array.of(follow) }],
+    })
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      traceChanged: true,
+      trace: [
+        step(1, 56, 0x407n, 0x407, 104),
+        step(2, 58, 104n, 0x407, 104),
+      ],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('s = 0x407')
+    expect(text).to.not.include('s = 104')
+  })
+
   it('prints only the struct field that changed when asked', () => {
     const intType = 1
     const pointType = 2
@@ -591,14 +818,14 @@ describe('formatReport', () => {
       expect(timeline.split('\n')).to.deep.equal([
         '[0] stimulus process_data_event sock=0',
         `  source: ${rel(calc)}`,
-        '   2    int acc = 0;',
-        '  12    return acc;',
+        '    2    int acc = 0;',
+        '   12    return acc;',
         `  source: ${rel(other)}`,
-        '   1  void other() {}',
+        '    1  void other() {}',
         '  trace: fn=calc block=block missing.c:4',
         '[1] stimulus process_data_event sock=0',
         `  source: ${rel(calc)}`,
-        '   2    int acc = 0;',
+        '    2    int acc = 0;',
       ])
       const json = JSON.parse(formatReportJson(report)) as { trace: { text: string }[] }
       expect(json.trace.map((entry) => entry.text)).to.deep.equal([

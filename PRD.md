@@ -113,7 +113,8 @@ The printer keeps `trace: fn=<name> block=<name>`. When the source file
 from the loc map is readable, it prints `source: <path relative to the
 working directory>` the first time that file appears under a frame, and
 again when the file changes. The following lines are the line number,
-padded to the widest printed line, and the source text. A missing file
+padded to the widest printed line, and the source text. The number starts
+one space to the right of `source:`. A missing file
 keeps ` <basename>:<line>` on the trace line. A module with no DWARF
 leaves `line` at 0, so the line stays `fn` / `block`.
 
@@ -372,9 +373,21 @@ at depth 4, and only one hop at depth 1.
 A C++ loc-map name is the Binaryen spelling, so `run()` is stored as
 `run\28\29`. The printer unescapes it and joins `DW_AT_name` or the linkage
 name. One subprogram of that name wins. Several overloads are compared with
-the formal types, after const, volatile, restrict, and typedef are removed.
+the formal types, after const, volatile, and restrict are removed.
 No matching overload gets a memory plan. `fn=` prints the unescaped name.
-Call-frame identity stays on the raw loc-map name. `containerOf` classifies
+Call-frame identity stays on the raw loc-map name. The loc-map signature
+text is normalized: `const`, `volatile`, `restrict`, a default argument, a
+`std::` prefix, and `void` as no parameters come off. A typedef spells as
+its own name, not the underlying type. A declaration is left out of the
+function map, a pointer with no target type spells as `void*`, and a
+parameter's wasm local is used only on the first trace of that call (a
+later line reads the frame slot; an unnamed parameter stays `local N`).
+A snapshot from before the variable's declaration line is not printed. A
+snapshot that changes without a store in the function is printed on the
+previous line of that call. A pointer to a base type stays the address;
+the byte behind it is not a new value of the pointer. A template in the name (`f<int>`)
+is cut off before the `DW_AT_name` lookup. The `findSubprogram` result is
+cached for that module. `containerOf` classifies
 the outer template, after one `std::__2::` or `std::` prefix, so
 `vector<string>` is a vector of 12-byte elements and not a string. A short
 string element is read from those bytes. A long one prints `0xADDR/len`.
