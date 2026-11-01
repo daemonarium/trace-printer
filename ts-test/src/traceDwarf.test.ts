@@ -33,6 +33,7 @@ const CONTAINERS = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/f
 const ASSOC = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/assoc.cpp')
 const EXPAND = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/expand.c')
 const NAMES = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/names.cpp')
+const SHARED = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/shared.cpp')
 const SYSROOT = join(STACK_ROOT, 'daemonarium/reflection-toolchain/sysroot/emscripten/cache/sysroot')
 const LIBCXX = join(SYSROOT, 'lib/wasm32-emscripten/libc++-debug-noexcept.a')
 const LIBCXXABI = join(SYSROOT, 'lib/wasm32-emscripten/libc++abi-debug-noexcept.a')
@@ -468,26 +469,54 @@ describe('dwarf source lines', function () {
     const traced = instrumentTrace(original, true, true)
     const plain = namedTimeline(original, traced, (exports) => (exports.play as () => number)())
     expect(plain.result, plain.text).to.equal(3)
-    const plainRow = timelineRow(plain.text, 'return head.value')
-    expect(plainRow, plain.text).to.match(/head = \{ value: 1, next: 0x[0-9a-f]+ \}/)
-    expect(plainRow, plain.text).to.not.match(/cycle/)
+    const plainRow = timelineBlock(plain.text, 'return head.value')
+    expect(plainRow, plain.text).to.match(/head = \{ value: 1, next: \{ value: 2, next: 0x[0-9a-f]+ cycle \} \}/)
     const deep = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), false, [
       { file: 'expand.c', line, name: 'head', depth: 4 },
     ])
-    const deepRow = timelineRow(deep.text, 'return head.value')
+    const deepRow = timelineBlock(deep.text, 'return head.value')
     expect(deepRow, deep.text).to.match(/head = \{ value: 1, next: \{ value: 2, next: 0x[0-9a-f]+ cycle \} \}/)
     const shallow = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), false, [
       { file: 'expand.c', line, name: 'head', depth: 1 },
     ])
-    const shallowRow = timelineRow(shallow.text, 'return head.value')
+    const shallowRow = timelineBlock(shallow.text, 'return head.value')
     expect(shallowRow, shallow.text).to.match(/head = \{ value: 1, next: \{ value: 2, next: 0x[0-9a-f]+ \} \}/)
-    expect(shallowRow, shallow.text).to.not.match(/cycle/)
+    expect(shallowRow, shallow.text).to.not.match(/head = \{ value: 1, next: \{ value: 2, next: 0x[0-9a-f]+ cycle \}/)
+  })
+
+  it('prints a shared_ptr pointee and stops when a raw pointer cycles back', async function () {
+    this.timeout(120_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(wasmDeterminismBin())) {
+      this.skip()
+      return
+    }
+    const original = await compileContainersFrom(SHARED)
+    const traced = instrumentTrace(original, true, true, true, true)
+    const run = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), true)
+    expect(run.result, run.text).to.equal(2)
+    const timeline = run.text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    expect(timeline, run.text).to.match(/sp = \{ value: 1, next: 0x[0-9a-f]+ cycle \}/)
+    expect(timeline, run.text).to.match(/link: \{ value: 1, next: 0x[0-9a-f]+ cycle \}/)
   })
 })
 
 function timelineRow(text: string, snippet: string): string | undefined {
   const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
   return timeline.split('\n').find((line) => line.includes(snippet))
+}
+
+function timelineBlock(text: string, snippet: string): string {
+  const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+  const lines = timeline.split('\n')
+  const index = lines.findIndex((line) => line.includes(snippet))
+  if (index < 0) return ''
+  const block = [lines[index]!]
+  for (let cursor = index + 1; cursor < lines.length; cursor++) {
+    const line = lines[cursor]!
+    if (!line.includes(' = ')) break
+    block.push(line)
+  }
+  return block.join('\n')
 }
 
 function writeU32(bytes: Uint8Array, offset: number, value: number): void {

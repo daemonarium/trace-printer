@@ -114,7 +114,7 @@ from the low bytes of that store.
 ```
 
 Emscripten libc++ `std::string` and `std::vector<int>` print as values, for example `v = [1, 2, 4]`. A nested container prints the same way, down to `--trace-depth` (default 8), so `vector<vector<int>>` is `[[1, 2], [3]]` and a long string element stays in quotes.
-`std::tuple<int, int>` prints `{ 7, 8 }`, `std::optional<int>` prints `11` or `nullopt`, and `std::unique_ptr<int>` prints the pointee.
+`std::tuple<int, int>` prints `{ 7, 8 }`, `std::optional<int>` prints `11` or `nullopt`, and `std::unique_ptr<int>` and `std::shared_ptr<int>` print the pointee.
 
 ```text
    75    fill(v);                       v = [1, 2, 4]
@@ -134,7 +134,7 @@ A C++ function whose loc-map name is `run\28\29` prints `fn=run()`. A base field
 
 `--trace-file=names.cpp` keeps trace lines from that file. The event timeline stays.
 
-`--trace-expand=expand.c:18:head` follows that variable's pointers on that line. `--trace-depth=4` is how far, and the same limit counts each nested container. A pointer already visited prints `0x103f0 cycle`.
+A variable whose type contains a pointer follows that chain by default, up to `--trace-depth`. `shared_ptr` prints its pointee the same way `unique_ptr` does. `--trace-expand=expand.c:18:head` still follows one variable on one line, and a `:depth` suffix can only make that one shallower. The same limit counts each nested container. A pointer already visited prints `0x103f0 cycle` and that branch stops, even when depth remains.
 
 `--trace-globals` prints `global N = i32 value` the same way for wasm
 globals. A module with no DWARF keeps the raw `local N` / `global N` lines.
@@ -246,8 +246,10 @@ criterion is met.
   prints each store on the line that wrote it. libc++ `string` / `vector`
   print as `s = "hi"` and `v = [1, 2, 4]`. A nested container is read down
   to `--trace-depth`. `map`, `set`, and `unordered_map`
-  print their elements. `--trace-expand` follows one variable deeper on one
-  line. A loc-map name such as `run\28\29` joins the DWARF subprogram, a
+  print their elements. A pointer chain follows by default up to
+  `--trace-depth`, and a repeated address prints `cycle` and stops.
+  `shared_ptr` prints its pointee the same way `unique_ptr` does.
+  `--trace-expand` still follows one variable on one line. A loc-map name such as `run\28\29` joins the DWARF subprogram, a
   non-virtual base contributes its fields, and `--trace-file` keeps trace
   lines from that file. A mature DWARF reader (D) is still open.
   No C++ expression interpreter (`PRD.md` Phase 3)

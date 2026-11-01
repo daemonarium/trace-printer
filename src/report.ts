@@ -19,6 +19,7 @@ import {
   sourceFileMatches,
   typeByteSize,
   unescapeWasmName,
+  sharedPtrSlot,
   uniquePtrSlot,
   type DwarfInfo,
   type DwarfStructType,
@@ -581,15 +582,30 @@ function libcxxValue(
     const next = Math.max(depth - 1, 0)
     return formatNode(renderNode(info, value.type, slice, undefined, next, undefined, undefined, childExpand(expand, next)))
   }
-  if (kind === 'unique-ptr') {
-    const slot = uniquePtrSlot(info, typeRef)
+  if (kind === 'unique-ptr' || kind === 'shared-ptr') {
+    const slot = kind === 'unique-ptr' ? uniquePtrSlot(info, typeRef) : sharedPtrSlot(info, typeRef)
     if (!slot || bytes.length < slot.offset + 4) return undefined
     const addr = readU32Bytes(bytes.subarray(slot.offset, slot.offset + 4))
     if (addr <= 0) return '0x0'
+    if (expand?.seen.has(addr)) return `0x${addr.toString(16)} cycle`
     const followed = expand?.followed.get(addr)
-    if (!followed || followed.length === 0) return `0x${addr.toString(16)}`
-    // The pointee is the value. A pointer inside it stays an address.
-    return formatNode(renderNode(info, slot.pointee, followed, undefined, Math.max(depth - 1, 1)))
+    if (!followed || followed.length === 0) {
+      if (expand?.cycles.has(addr)) return `0x${addr.toString(16)} cycle`
+      return `0x${addr.toString(16)}`
+    }
+    // The pointee is the value. A pointer inside it follows the same chain.
+    expand?.seen.add(addr)
+    const next = Math.max(depth - 1, 1)
+    return formatNode(renderNode(
+      info,
+      slot.pointee,
+      followed,
+      undefined,
+      next,
+      undefined,
+      undefined,
+      childExpand(expand, next)
+    ))
   }
   return undefined
 }
@@ -622,7 +638,9 @@ function renderNode(
     const addr = bytes.length >= 4 ? readU32Bytes(bytes) : 0
     if (expand) {
       if (addr <= 0) return { kind: 'scalar', text: '0x0' }
-      if (expand.cycles.has(addr) || expand.seen.has(addr)) {
+      // seen is this render. cycles is an address the walk already passed,
+      // such as the struct that owns the chain, and it has no followed bytes.
+      if (expand.seen.has(addr)) {
         return { kind: 'scalar', text: `0x${addr.toString(16)} cycle` }
       }
       const followed = expand.followed.get(addr)
@@ -638,6 +656,9 @@ function renderNode(
           undefined,
           childExpand(expand, depth - 1)
         )
+      }
+      if (expand.cycles.has(addr)) {
+        return { kind: 'scalar', text: `0x${addr.toString(16)} cycle` }
       }
       return { kind: 'scalar', text: `0x${addr.toString(16)}` }
     }

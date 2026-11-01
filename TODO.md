@@ -200,7 +200,9 @@ a release-built fixture falls back to function / block ids.
   `m = {1: 2, 3: 4}`, `s = [1, 2, 4]`, both hash entries, and
   `mv = {1: [2, 4]}`. `play()` returns 8
 - [x] `--trace-expand=file:line:name` and `--trace-depth=N`. A repeated
-  pointer prints `cycle`. `expand.c` shows one hop at depth 1 and the
+  pointer prints `cycle` and that branch stops even when depth remains.
+  The default read follows a pointer chain to `--trace-depth`. `expand.c`
+  shows the cycle without `--trace-expand`, one hop at depth 1, and the
   cycle at depth 4. The same depth limits nested containers, and
   `--trace-depth` works with `--trace` alone
 - [x] Loc-map `\xx` names join DWARF (`run\28\29` → `run`). An overload
@@ -214,7 +216,8 @@ a release-built fixture falls back to function / block ids.
   dereferences one level. A store located in another file is printed on
   the function's own line. An inlined header row does not replace the
   compile unit's line. `tuple` prints `{ 7, 8 }`, `optional` prints the
-  value or `nullopt`, and `unique_ptr` prints its pointee. A subprogram
+  value or `nullopt`, and `unique_ptr` and `shared_ptr` print the pointee.
+  A pointer inside that pointee follows the same chain. A subprogram
   with only unnamed formals does not print the frame-pointer local
 - [x] `containerOf` matches the outer template. `vector<string>` is a
   vector of 12-byte elements. A short string element prints from those

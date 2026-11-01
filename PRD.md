@@ -375,14 +375,20 @@ walk. A comparator or hash that grows the object stays a plain struct.
 `--trace-expand=file:line:name` follows pointers of that variable on that
 line, and turns on `--trace-lines` and local capture. `--trace-depth=N`
 sets the maximum depth, default 8, and it works with `--trace` alone.
+The default read follows a pointer chain to that depth for any variable
+whose type contains a pointer. `int**` prints the final integer. A
+`const char*` stays an address. `shared_ptr` prints its pointee the same
+way `unique_ptr` does, and the control block is not read. An empty one
+prints `0x0`. A pointer inside that pointee follows the same chain.
 A `:depth` suffix on one expand lowers
 it and cannot exceed the maximum. Each pointer hop, each nested struct
 or array, and each nested container costs one level. The host records bytes it followed and the
 addresses it has already seen. A second pointer to one of those addresses
-prints `0xADDR cycle` and is not read again. One expansion stops at 32
+prints `0xADDR cycle` and is not read again, even when depth remains.
+One expansion stops at 32
 nodes. An expand that matches no location prints one stderr line and replay
 continues. `expand.c` shows `head = { value: 1, next: { value: 2, next: 0x… cycle } }`
-at depth 4, and only one hop at depth 1.
+with no `--trace-expand` and at depth 4, and only one hop at depth 1.
 
 A C++ loc-map name is the Binaryen spelling, so `run()` is stored as
 `run\28\29`. The printer unescapes it and joins `DW_AT_name` or the linkage
@@ -413,8 +419,8 @@ subprograms stay out of the function map. A second pass copies non-virtual
 base members in at the base offset. An empty base adds nothing, and a base
 with `DW_AT_virtuality` set is skipped. `tuple` prints `{ 7, 8 }`.
 `optional` prints its value, or `nullopt` when it is empty.
-`unique_ptr` shows the pointee, or the pointer address when that read is
-absent. A pointer inside the pointee is not followed. A value written by a
+`unique_ptr` and `shared_ptr` show the pointee, or the pointer address when that read is
+absent. A pointer inside the pointee follows the chain up to `--trace-depth`, and a repeated address stops that branch. A value written by a
 callee is printed again on the next line of the caller when the bytes
 differ. `names.cpp` shows `child.base`,
 `s = "hi"`, `words = ["hi"]`, `tup = { 7, 8 }`, `opt = 11`, and the

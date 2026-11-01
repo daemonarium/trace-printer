@@ -785,6 +785,190 @@ describe('formatReport', () => {
     expect(text).to.not.include('__ptr_')
   })
 
+  it('follows a pointer chain, a shared_ptr, and stops on a cycle', () => {
+    const intType = 1
+    const nodeType = 2
+    const nodePtr = 3
+    const intPtr = 4
+    const intPtrPtr = 5
+    const sharedType = 6
+    const holderType = 7
+    const uniquePtrType = 8
+    const uniquePairType = 9
+    const loopType = 10
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setUint32(0, value, true)
+      return bytes
+    }
+    const join = (parts: Uint8Array[]) => {
+      const size = parts.reduce((sum, part) => sum + part.length, 0)
+      const bytes = new Uint8Array(size)
+      let offset = 0
+      for (const part of parts) {
+        bytes.set(part, offset)
+        offset += part.length
+      }
+      return bytes
+    }
+    const hold = {
+      name: 'hold',
+      vars: [
+        { name: 'pp', type: intPtrPtr, loc: { kind: 'fbreg' as const, offset: 0 } },
+        { name: 'head', type: nodePtr, loc: { kind: 'fbreg' as const, offset: 4 } },
+        { name: 'sp', type: sharedType, loc: { kind: 'fbreg' as const, offset: 8 } },
+        { name: 'box', type: holderType, loc: { kind: 'fbreg' as const, offset: 16 } },
+        { name: 'empty', type: sharedType, loc: { kind: 'fbreg' as const, offset: 24 } },
+        { name: 'up', type: uniquePtrType, loc: { kind: 'fbreg' as const, offset: 32 } },
+        { name: 'own', type: loopType, loc: { kind: 'fbreg' as const, offset: 36 } },
+      ],
+      formals: [],
+    }
+    const dwarf = {
+      types: new Map<number, object>([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+        [nodeType, {
+          kind: 'struct',
+          name: 'Node',
+          byteSize: 8,
+          members: [
+            { name: 'value', type: intType, offset: 0 },
+            { name: 'next', type: nodePtr, offset: 4 },
+          ],
+        }],
+        [nodePtr, { kind: 'pointer', type: nodeType, byteSize: 4 }],
+        [intPtr, { kind: 'pointer', type: intType, byteSize: 4 }],
+        [intPtrPtr, { kind: 'pointer', type: intPtr, byteSize: 4 }],
+        [sharedType, {
+          kind: 'struct',
+          name: 'std::shared_ptr<Node>',
+          byteSize: 8,
+          members: [
+            { name: '__ptr_', type: nodePtr, offset: 0 },
+            { name: '__cntrl_', type: nodePtr, offset: 4 },
+          ],
+          params: [nodeType],
+        }],
+        [holderType, {
+          kind: 'struct',
+          name: 'Holder',
+          byteSize: 8,
+          members: [{ name: 'link', type: sharedType, offset: 0 }],
+        }],
+        [uniquePairType, {
+          kind: 'struct',
+          name: 'std::__compressed_pair<Node*, std::default_delete<Node>>',
+          byteSize: 4,
+          members: [{ name: '__value_', type: nodePtr, offset: 0 }],
+        }],
+        [uniquePtrType, {
+          kind: 'struct',
+          name: 'std::unique_ptr<Node>',
+          byteSize: 4,
+          members: [{ name: '__ptr_', type: uniquePairType, offset: 0 }],
+          params: [nodeType],
+        }],
+        [loopType, {
+          kind: 'struct',
+          name: 'Loop',
+          byteSize: 8,
+          members: [
+            { name: 'value', type: intType, offset: 0 },
+            { name: 'next', type: nodePtr, offset: 4 },
+          ],
+        }],
+      ]),
+      subs: new Map([['hold', hold]]),
+    }
+    const nodeA = join([i32(1), i32(0x300)])
+    const nodeB = join([i32(2), i32(0x200)])
+    const sharedBytes = join([i32(0x300), i32(0x400)])
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      trace: [{
+        frameIndex: 0,
+        locId: 1,
+        functionName: 'hold',
+        blockName: '',
+        instructionOffset: 1,
+        file: '',
+        line: 0,
+        column: 0,
+        manaUsed: 0,
+        memory: [
+          {
+            offset: 0,
+            bytes: i32(0x10),
+            followed: [
+              { addr: 0x10, bytes: i32(0x20) },
+              { addr: 0x20, bytes: i32(7) },
+            ],
+            expandDepth: 8,
+          },
+          {
+            offset: 4,
+            bytes: i32(0x200),
+            followed: [
+              { addr: 0x200, bytes: nodeA },
+              { addr: 0x300, bytes: nodeB },
+            ],
+            cycles: [0x200],
+            expandDepth: 8,
+          },
+          {
+            offset: 8,
+            bytes: sharedBytes,
+            followed: [
+              { addr: 0x300, bytes: nodeB },
+              { addr: 0x200, bytes: nodeA },
+            ],
+            cycles: [0x300],
+            expandDepth: 8,
+          },
+          {
+            offset: 16,
+            bytes: sharedBytes,
+            followed: [
+              { addr: 0x300, bytes: nodeB },
+              { addr: 0x200, bytes: nodeA },
+            ],
+            cycles: [0x300],
+            expandDepth: 8,
+          },
+          { offset: 24, bytes: join([i32(0), i32(0)]), expandDepth: 8 },
+          {
+            offset: 32,
+            bytes: i32(0x200),
+            followed: [
+              { addr: 0x200, bytes: nodeA },
+              { addr: 0x300, bytes: nodeB },
+            ],
+            cycles: [0x200],
+            expandDepth: 8,
+          },
+          {
+            offset: 36,
+            bytes: join([i32(3), i32(0x500)]),
+            cycles: [0x500],
+            expandDepth: 8,
+          },
+        ],
+      }],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('pp = 7')
+    expect(text).to.match(/head = \{ value: 1, next: \{ value: 2, next: 0x200 cycle \} \}/)
+    expect(text).to.match(/sp = \{ value: 2, next: \{ value: 1, next: 0x300 cycle \} \}/)
+    expect(text).to.match(/box = \{ link: \{ value: 2, next: \{ value: 1, next: 0x300 cycle \} \} \}/)
+    expect(text).to.include('empty = 0x0')
+    expect(text).to.match(/up = \{ value: 1, next: \{ value: 2, next: 0x200 cycle \} \}/)
+    expect(text).to.match(/own = \{ value: 3, next: 0x500 cycle \}/)
+    expect(text).to.not.include('__ptr_')
+    expect(text).to.not.include('__cntrl_')
+  })
+
   it('hides a variable until its declaration and keeps a later value', () => {
     const intType = 1
     const i32 = (value: number) => {

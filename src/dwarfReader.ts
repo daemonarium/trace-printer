@@ -741,15 +741,24 @@ function outerCppName(name: string): string {
   return name
 }
 
-export type LibcxxValueKind = 'tuple' | 'optional' | 'unique-ptr'
+export type LibcxxValueKind = 'tuple' | 'optional' | 'unique-ptr' | 'shared-ptr'
 
-/** tuple, optional, and unique_ptr print as values. A nested name stays a field. */
+/** tuple, optional, unique_ptr, and shared_ptr print as values. A nested name stays a field. */
 export function libcxxValueKind(name: string): LibcxxValueKind | undefined {
   const outer = outerCppName(name)
   if (outer.startsWith('tuple<')) return 'tuple'
   if (outer.startsWith('optional<')) return 'optional'
   if (outer.startsWith('unique_ptr<')) return 'unique-ptr'
+  if (outer.startsWith('shared_ptr<')) return 'shared-ptr'
   return undefined
+}
+
+/** A pointer to a 1-byte base stays an address, so a char* is not one character. */
+function isCharPointer(info: DwarfInfo, typeRef: number): boolean {
+  const type = unwrap(info, typeRef)
+  if (!type || type.kind !== 'pointer') return false
+  const pointee = unwrap(info, type.type)
+  return pointee?.kind === 'base' && typeByteSize(info, type.type) === 1
 }
 
 function isLibcxxString(name: string): boolean {
@@ -910,6 +919,10 @@ function schemaOf(
   const type = unwrap(info, typeRef)
   if (!type) return undefined
   if (type.kind === 'pointer') {
+    // A char* is text, not a value to walk. Leave it as an address.
+    if (isCharPointer(info, typeRef)) {
+      return { offset: 0, size: type.byteSize || 4, kind: 'pointer' }
+    }
     const pointeeSize = typeByteSize(info, type.type)
     // A pointer starts a new by-value path. Depth bounds the chain.
     const pointee = depth > 0 ? schemaOf(info, type.type, depth - 1, new Set()) : undefined
@@ -932,6 +945,9 @@ function schemaOf(
     }
   }
   if (type.kind === 'struct') {
+    // unique_ptr and shared_ptr are one pointer, not the control block or deleter.
+    const smart = smartPointerSchema(info, typeRef, type, depth, stack)
+    if (smart) return smart
     if (stack.has(typeRef)) return { offset: 0, size: type.byteSize, kind: 'struct' }
     stack.add(typeRef)
     const fields: ExpandField[] = []
@@ -939,9 +955,13 @@ function schemaOf(
       for (const member of type.members) {
         const child = schemaOf(info, member.type, depth - 1, stack)
         if (!child) continue
+        const memberType = unwrap(info, member.type)
+        const smartMember = memberType?.kind === 'struct' && (
+          libcxxValueKind(memberType.name) === 'unique-ptr' || libcxxValueKind(memberType.name) === 'shared-ptr'
+        )
         fields.push({
           ...child,
-          offset: member.offset,
+          offset: member.offset + (smartMember ? child.offset : 0),
           size: child.size || typeByteSize(info, member.type),
         })
       }
@@ -1019,9 +1039,15 @@ export function applyExpands(
       const variable = plan.get(entry.locId)!.vars[index]!
       const container = containerOf(info, source.type)
       const elements = container?.layout === 'libcxx-tree' || container?.layout === 'libcxx-hash'
+      const linked = elements ? undefined : variableExpand(
+        info,
+        source.type,
+        typeByteSize(info, source.type),
+        expand.depth
+      )
       const schema = elements && container
         ? elementSchema(info, source.type, container, expand.depth)
-        : schemaOf(info, source.type, expand.depth, new Set())
+        : linked ?? schemaOf(info, source.type, expand.depth, new Set())
       if (!schema) continue
       variable.expand = schema
       variable.expandDepth = expand.depth
@@ -1264,22 +1290,131 @@ export function uniquePtrSlot(
   return firstPointer(info, type, 0, new Set())
 }
 
-function uniquePtrExpand(info: DwarfInfo, typeRef: number, byteSize: number): ExpandField | undefined {
-  const slot = uniquePtrSlot(info, typeRef)
+function sameUnwrapped(info: DwarfInfo, left: number, right: number): boolean {
+  if (left === right) return true
+  const a = unwrap(info, left)
+  const b = unwrap(info, right)
+  if (!a || !b || a.kind !== b.kind) return false
+  if (a.kind === 'struct' && b.kind === 'struct') return a.name !== '' && a.name === b.name
+  if (a.kind === 'base' && b.kind === 'base') return a.name === b.name && a.byteSize === b.byteSize
+  return a === b
+}
+
+/** A pointer whose target is the wanted type, through nested structs. */
+function pointerTo(
+  info: DwarfInfo,
+  type: DwarfType,
+  base: number,
+  wanted: number,
+  seen: Set<number>
+): { offset: number; pointee: number } | undefined {
+  if (type.kind !== 'struct') return undefined
+  for (const member of type.members) {
+    const child = unwrap(info, member.type)
+    if (child?.kind === 'pointer' && sameUnwrapped(info, child.type, wanted)) {
+      return { offset: base + member.offset, pointee: child.type }
+    }
+  }
+  for (const member of type.members) {
+    const child = unwrap(info, member.type)
+    if (child?.kind !== 'struct' || seen.has(member.type)) continue
+    seen.add(member.type)
+    const found = pointerTo(info, child, base + member.offset, wanted, seen)
+    if (found) return found
+  }
+  return undefined
+}
+
+/** The element pointer stored in a libc++ shared_ptr. The control block is the other pointer. */
+export function sharedPtrSlot(
+  info: DwarfInfo,
+  typeRef: number
+): { offset: number; pointee: number } | undefined {
+  const type = unwrap(info, typeRef)
+  if (!type || type.kind !== 'struct' || libcxxValueKind(type.name) !== 'shared-ptr') return undefined
+  const wanted = type.params?.[0]
+  if (wanted !== undefined) {
+    const match = pointerTo(info, type, 0, wanted, new Set())
+    if (match) return match
+  }
+  return firstPointer(info, type, 0, new Set())
+}
+
+function smartSlot(
+  info: DwarfInfo,
+  typeRef: number,
+  kind: LibcxxValueKind | undefined
+): { offset: number; pointee: number } | undefined {
+  if (kind === 'unique-ptr') return uniquePtrSlot(info, typeRef)
+  if (kind === 'shared-ptr') return sharedPtrSlot(info, typeRef)
+  return undefined
+}
+
+/**
+ * unique_ptr and shared_ptr walk as one pointer to the element.
+ * The offset is the pointer inside the smart-pointer object.
+ */
+function smartPointerSchema(
+  info: DwarfInfo,
+  typeRef: number,
+  type: DwarfStructType,
+  depth: number,
+  stack: Set<number>
+): ExpandField | undefined {
+  const kind = libcxxValueKind(type.name)
+  const slot = smartSlot(info, typeRef, kind)
   if (!slot) return undefined
   const pointeeSize = typeByteSize(info, slot.pointee)
   if (pointeeSize <= 0) return undefined
+  const pointee = depth > 0 ? schemaOf(info, slot.pointee, depth - 1, stack) : undefined
+  const child = pointee ?? { offset: 0, size: pointeeSize, kind: 'scalar' as const }
   return {
-    offset: 0,
-    size: byteSize,
-    kind: 'struct',
-    fields: [{
-      offset: slot.offset,
-      size: 4,
-      kind: 'pointer',
-      fields: [{ offset: 0, size: pointeeSize, kind: 'scalar' }],
-    }],
+    offset: slot.offset,
+    size: 4,
+    kind: 'pointer',
+    fields: [{ ...child, size: child.size || pointeeSize }],
   }
+}
+
+/** True when a value of this type can point at another value within depth. Containers stay opaque. */
+function containsPointer(info: DwarfInfo, typeRef: number, depth: number, seen = new Set<number>()): boolean {
+  if (depth <= 0) return false
+  const type = unwrap(info, typeRef)
+  if (!type) return false
+  if (type.kind === 'pointer') return !isCharPointer(info, typeRef)
+  if (type.kind === 'array') return containsPointer(info, type.element, depth - 1, seen)
+  if (type.kind !== 'struct') return false
+  if (containerOf(info, typeRef)) return false
+  const kind = libcxxValueKind(type.name)
+  if (kind === 'unique-ptr' || kind === 'shared-ptr') return true
+  if (seen.has(typeRef)) return false
+  seen.add(typeRef)
+  for (const member of type.members) {
+    const memberType = unwrap(info, member.type)
+    const memberKind = memberType?.kind === 'struct' ? libcxxValueKind(memberType.name) : undefined
+    const immediate = (memberType?.kind === 'pointer' && !isCharPointer(info, member.type))
+      || memberKind === 'unique-ptr'
+      || memberKind === 'shared-ptr'
+    if (immediate || containsPointer(info, member.type, depth - 1, seen)) {
+      seen.delete(typeRef)
+      return true
+    }
+  }
+  seen.delete(typeRef)
+  return false
+}
+
+/** Schema for a variable that contains a pointer. A smart pointer keeps its element pointer's offset. */
+function variableExpand(info: DwarfInfo, typeRef: number, byteSize: number, depth: number): ExpandField | undefined {
+  if (!containsPointer(info, typeRef, depth)) return undefined
+  const schema = schemaOf(info, typeRef, depth, new Set())
+  if (!schema) return undefined
+  const type = unwrap(info, typeRef)
+  const kind = type?.kind === 'struct' ? libcxxValueKind(type.name) : undefined
+  if (kind === 'unique-ptr' || kind === 'shared-ptr') {
+    return { offset: 0, size: byteSize, kind: 'struct', fields: [schema] }
+  }
+  return schema
 }
 
 /**
@@ -1307,19 +1442,10 @@ export function memoryPlanFor(
       if (variable.loc.kind !== 'fbreg') continue
       const byteSize = typeByteSize(info, variable.type)
       if (byteSize <= 0) continue
-      const owned = uniquePtrExpand(info, variable.type, byteSize)
-      if (owned) {
-        vars.push({
-          offset: variable.loc.offset,
-          byteSize,
-          expand: owned,
-          expandDepth: 1,
-        })
-        continue
-      }
       const follow = pointerFollowBytes(info, variable.type)
       const container = containerOf(info, variable.type)
       const nests = elementNests(info, variable.type, depth)
+      const expand = variableExpand(info, variable.type, byteSize, depth)
       vars.push({
         offset: variable.loc.offset,
         byteSize,
@@ -1327,6 +1453,8 @@ export function memoryPlanFor(
         layout: container?.layout,
         elementSize: container?.elementSize,
         nests: nests.length > 0 ? nests : undefined,
+        expand,
+        expandDepth: expand ? depth : undefined,
       })
     }
     if (vars.length === 0) continue
