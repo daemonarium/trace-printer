@@ -14,6 +14,8 @@ const DW_TAG_POINTER = 0x0f
 const DW_TAG_COMPILE_UNIT = 0x11
 const DW_TAG_STRUCTURE = 0x13
 const DW_TAG_TYPEDEF = 0x16
+const DW_TAG_UNION = 0x17
+const DW_TAG_INHERITANCE = 0x1c
 const DW_TAG_SUBRANGE = 0x21
 const DW_TAG_BASE = 0x24
 const DW_TAG_CONST = 0x26
@@ -34,6 +36,7 @@ const DW_AT_TYPE = 0x49
 const DW_AT_ENCODING = 0x3e
 const DW_AT_FRAME_BASE = 0x40
 const DW_AT_LINKAGE_NAME = 0x6e
+const DW_AT_VIRTUALITY = 0x4c
 
 const DW_FORM_ADDR = 0x01
 const DW_FORM_BLOCK2 = 0x03
@@ -88,6 +91,11 @@ export interface DwarfMember {
   offset: number
 }
 
+export interface DwarfBaseRef {
+  type: number
+  offset: number
+}
+
 export interface DwarfStructType {
   kind: 'struct'
   name: string
@@ -95,6 +103,8 @@ export interface DwarfStructType {
   members: DwarfMember[]
   /** DW_TAG_template_type_parameter children, in source order. */
   params?: number[]
+  /** Non-virtual bases. Cleared once their members are copied in. */
+  bases?: DwarfBaseRef[]
 }
 
 export interface DwarfArrayType {
@@ -122,15 +132,23 @@ export interface DwarfVar {
   loc: WasmLocation
 }
 
+export interface DwarfFormal {
+  type: number
+}
+
 export interface DwarfSubprogram {
   name: string
   frameBase?: { kind: 'local' | 'global'; index: number }
   vars: DwarfVar[]
+  /** Formal parameters in DIE order, including ones with no location. */
+  formals?: DwarfFormal[]
 }
 
 export interface DwarfInfo {
   types: Map<number, DwarfType>
   subs: Map<string, DwarfSubprogram>
+  /** Every subprogram that shares a DW_AT_name. subs keeps the last one. */
+  byName?: Map<string, DwarfSubprogram[]>
 }
 
 interface AttrValue {
@@ -462,9 +480,10 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
     })
     return
   }
-  if (die.tag === DW_TAG_STRUCTURE || die.tag === DW_TAG_CLASS) {
+  if (die.tag === DW_TAG_STRUCTURE || die.tag === DW_TAG_CLASS || die.tag === DW_TAG_UNION) {
     const members: DwarfMember[] = []
     const params: number[] = []
+    const bases: DwarfBaseRef[] = []
     for (const child of die.children) {
       if (child.tag === DW_TAG_MEMBER) {
         members.push({
@@ -475,15 +494,28 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
       } else if (child.tag === DW_TAG_TEMPLATE_TYPE) {
         const ref = attrRef(child, DW_AT_TYPE)
         if (ref !== undefined) params.push(ref)
+      } else if (child.tag === DW_TAG_INHERITANCE) {
+        const virtuality = attrNum(child, DW_AT_VIRTUALITY) ?? 0
+        if (virtuality !== 0) continue
+        const ref = attrRef(child, DW_AT_TYPE)
+        if (ref === undefined) continue
+        bases.push({
+          type: ref,
+          offset: memberOffset(child.attrs.get(DW_AT_DATA_MEMBER_LOCATION)),
+        })
+      } else if (child.tag !== DW_TAG_SUBPROGRAM) {
+        collect(child, info, addressSize, undefined)
       }
     }
-    info.types.set(die.offset, {
+    const record: DwarfStructType = {
       kind: 'struct',
       name: attrStr(die, DW_AT_NAME),
       byteSize: attrNum(die, DW_AT_BYTE_SIZE) ?? 0,
       members,
       params,
-    })
+    }
+    if (bases.length > 0) record.bases = bases
+    info.types.set(die.offset, record)
     return
   }
   if (die.tag === DW_TAG_ARRAY) {
@@ -507,14 +539,23 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
     const name = attrStr(die, DW_AT_NAME)
     const linkage = attrStr(die, DW_AT_LINKAGE_NAME)
     const frame = parseLocation(die.attrs.get(DW_AT_FRAME_BASE)?.bytes)
-    const next: DwarfSubprogram = { name, vars: [] }
+    const next: DwarfSubprogram = { name, vars: [], formals: [] }
     if (frame && (frame.kind === 'local' || frame.kind === 'global')) {
       next.frameBase = { kind: frame.kind, index: frame.index }
     }
-    if (name) info.subs.set(name, next)
+    if (name) {
+      info.subs.set(name, next)
+      const listed = info.byName?.get(name) ?? []
+      listed.push(next)
+      info.byName?.set(name, listed)
+    }
     if (linkage && linkage !== name) info.subs.set(linkage, next)
     for (const child of die.children) collect(child, info, addressSize, next)
     return
+  }
+  if (die.tag === DW_TAG_FORMAL && sub) {
+    sub.formals = sub.formals ?? []
+    sub.formals.push({ type: attrRef(die, DW_AT_TYPE) ?? 0 })
   }
   if ((die.tag === DW_TAG_FORMAL || die.tag === DW_TAG_VARIABLE) && sub) {
     const loc = parseLocation(die.attrs.get(DW_AT_LOCATION)?.bytes)
@@ -533,6 +574,44 @@ function fillArraySizes(info: DwarfInfo): void {
     const element = typeByteSize(info, type.element)
     type.byteSize = element > 0 && type.count > 0 ? element * type.count : 0
   }
+}
+
+/** Copy non-virtual base members onto the derived type. An empty base adds nothing. */
+function flattenBases(info: DwarfInfo): void {
+  const updates: { type: DwarfStructType; members: DwarfMember[] }[] = []
+  for (const type of info.types.values()) {
+    if (type.kind !== 'struct' || !type.bases?.length) continue
+    const seen = new Set<number>()
+    const inherited: DwarfMember[] = []
+    for (const base of type.bases) {
+      inherited.push(...inheritedMembers(info, base.type, base.offset, seen))
+    }
+    updates.push({ type, members: [...inherited, ...type.members] })
+  }
+  for (const update of updates) {
+    update.type.members = update.members
+    update.type.bases = undefined
+  }
+}
+
+function inheritedMembers(
+  info: DwarfInfo,
+  typeRef: number,
+  shift: number,
+  seen: Set<number>
+): DwarfMember[] {
+  if (seen.has(typeRef)) return []
+  const type = info.types.get(typeRef)
+  if (!type || type.kind !== 'struct' || type.byteSize === 0) return []
+  seen.add(typeRef)
+  const out: DwarfMember[] = []
+  for (const base of type.bases ?? []) {
+    out.push(...inheritedMembers(info, base.type, shift + base.offset, seen))
+  }
+  for (const member of type.members) {
+    out.push({ name: member.name, type: member.type, offset: member.offset + shift })
+  }
+  return out
 }
 
 /** Byte size of a type, unwrapping typedefs. 0 when the type is unknown. */
@@ -628,23 +707,31 @@ export interface TraceExpandRequest {
   depth: number
 }
 
+/** One `std::__2::` or `std::` prefix, so a container named inside a template argument stays nested. */
+function outerCppName(name: string): string {
+  if (name.startsWith('std::__2::')) return name.slice('std::__2::'.length)
+  if (name.startsWith('std::')) return name.slice('std::'.length)
+  return name
+}
+
 function isLibcxxString(name: string): boolean {
-  return name.includes('basic_string<char,') || name.includes('basic_string<char>')
+  return outerCppName(name).startsWith('basic_string<char')
 }
 
 function isLibcxxVector(name: string): boolean {
-  if (name.includes('vector<bool')) return false
-  return name.includes('vector<')
+  const outer = outerCppName(name)
+  if (outer.startsWith('vector<bool')) return false
+  return outer.startsWith('vector<')
 }
 
 type AssocKind = 'hash-map' | 'hash-set' | 'tree-map' | 'tree-set'
 
 function assocKind(name: string): AssocKind | undefined {
-  const unordered = name.includes('unordered_')
-  if (unordered && name.includes('map<')) return 'hash-map'
-  if (unordered && name.includes('set<')) return 'hash-set'
-  if (name.includes('map<')) return 'tree-map'
-  if (name.includes('set<')) return 'tree-set'
+  const outer = outerCppName(name)
+  if (outer.startsWith('unordered_map')) return 'hash-map'
+  if (outer.startsWith('unordered_set')) return 'hash-set'
+  if (outer.startsWith('multimap<') || outer.startsWith('map<')) return 'tree-map'
+  if (outer.startsWith('multiset<') || outer.startsWith('set<')) return 'tree-set'
   return undefined
 }
 
@@ -780,7 +867,8 @@ function elementSchema(info: DwarfInfo, typeRef: number, container: ContainerInf
   }
 }
 
-function expandFileMatches(locFile: string, wanted: string): boolean {
+/** Full loc-map path or the file's own name. */
+export function sourceFileMatches(locFile: string, wanted: string): boolean {
   if (locFile === wanted) return true
   const base = locFile.split(/[/\\]/).pop() ?? locFile
   return base === wanted
@@ -801,9 +889,9 @@ export function applyExpands(
   for (const expand of expands) {
     let applied = false
     for (const entry of entries) {
-      if (entry.line !== expand.line || !expandFileMatches(entry.file, expand.file)) continue
+      if (entry.line !== expand.line || !sourceFileMatches(entry.file, expand.file)) continue
       const site = plan.get(entry.locId)
-      const sub = info.subs.get(entry.functionName)
+      const sub = findSubprogram(info, entry.functionName)
       if (!site || !sub) continue
       const source = sub.vars.find((variable) =>
         variable.loc.kind === 'fbreg' && variable.name === expand.name
@@ -838,14 +926,14 @@ export function applyExpands(
 /**
  * Read `.debug_info` from a wasm module. Undefined when the module has no
  * DWARF. The subset is what clang -g -O0 emits for C scalars, pointers,
- * structs, arrays, and libc++ string / vector.
+ * structs, unions, non-virtual bases, and libc++ string / vector.
  */
 export function readDwarf(wasm: Uint8Array): DwarfInfo | undefined {
   const infoBytes = customSection(wasm, '.debug_info')
   const abbrevBytes = customSection(wasm, '.debug_abbrev')
   if (!infoBytes || !abbrevBytes || infoBytes.length < 11) return undefined
   const strings = customSection(wasm, '.debug_str') ?? new Uint8Array()
-  const info: DwarfInfo = { types: new Map(), subs: new Map() }
+  const info: DwarfInfo = { types: new Map(), subs: new Map(), byName: new Map() }
   const abbrevCache = new Map<number, Map<number, Abbrev>>()
   let cursor = 0
   while (cursor + 11 <= infoBytes.length) {
@@ -873,7 +961,108 @@ export function readDwarf(wasm: Uint8Array): DwarfInfo | undefined {
     cursor = unitEnd
   }
   fillArraySizes(info)
+  flattenBases(info)
   return info
+}
+
+function hexNibble(ch: string): number | undefined {
+  const code = ch.charCodeAt(0)
+  if (code >= 48 && code <= 57) return code - 48
+  if (code >= 97 && code <= 102) return code - 87
+  if (code >= 65 && code <= 70) return code - 55
+  return undefined
+}
+
+/** Undo Binaryen's `\xx` escapes. A sequence that is not two hex digits stays as written. */
+export function unescapeWasmName(name: string): string {
+  let out = ''
+  for (let index = 0; index < name.length; index++) {
+    const ch = name[index]!
+    if (ch === '\\') {
+      const hi = hexNibble(name[index + 1] ?? '')
+      const lo = hexNibble(name[index + 2] ?? '')
+      if (hi !== undefined && lo !== undefined) {
+        out += String.fromCharCode((hi << 4) | lo)
+        index += 2
+        continue
+      }
+    }
+    out += ch
+  }
+  return out
+}
+
+function stripDedup(name: string): string | undefined {
+  const match = /^(.*)_(\d+)$/.exec(name)
+  if (!match?.[1]) return undefined
+  return match[1]
+}
+
+function trailingSignature(name: string): { prefix: string; params: string } | undefined {
+  if (!name.endsWith(')')) return undefined
+  let depth = 0
+  for (let index = name.length - 1; index >= 0; index--) {
+    const ch = name[index]
+    if (ch === ')') depth += 1
+    else if (ch === '(') {
+      depth -= 1
+      if (depth === 0) {
+        const params = name.slice(index + 1, -1)
+        if (params.includes('(') || params.includes(')')) return undefined
+        return { prefix: name.slice(0, index), params }
+      }
+    }
+  }
+  return undefined
+}
+
+function subsNamed(info: DwarfInfo, name: string): DwarfSubprogram[] {
+  if (info.byName) return info.byName.get(name) ?? []
+  const one = info.subs.get(name)
+  return one ? [one] : []
+}
+
+function typeSpell(info: DwarfInfo, typeRef: number, seen = new Set<number>()): string {
+  if (typeRef === 0 || seen.has(typeRef)) return '?'
+  seen.add(typeRef)
+  const type = info.types.get(typeRef)
+  if (!type) return '?'
+  if (type.kind === 'typedef') return typeSpell(info, type.type, seen)
+  if (type.kind === 'base') return type.name || '?'
+  if (type.kind === 'pointer') return `${typeSpell(info, type.type, seen)}*`
+  if (type.kind === 'struct') return type.name || '?'
+  if (type.kind === 'array') return `${typeSpell(info, type.element, seen)}[${type.count}]`
+  return '?'
+}
+
+function formalText(info: DwarfInfo, sub: DwarfSubprogram): string {
+  return (sub.formals ?? []).map((formal) => typeSpell(info, formal.type)).join(', ')
+}
+
+function matchPlain(info: DwarfInfo, plain: string): DwarfSubprogram | undefined {
+  const signature = trailingSignature(plain)
+  if (signature) {
+    const list = subsNamed(info, signature.prefix)
+    if (list.length === 1) return list[0]
+    if (list.length === 0) return undefined
+    const matched = list.filter((sub) => formalText(info, sub) === signature.params)
+    return matched.length === 1 ? matched[0] : undefined
+  }
+  return info.subs.get(plain)
+}
+
+/**
+ * Loc-map name to the DWARF subprogram. Escapes come off first. A trailing
+ * `(...)` selects one DW_AT_name, and overloads need the same formal types.
+ * No matching overload returns nothing.
+ */
+export function findSubprogram(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {
+  const plain = unescapeWasmName(functionName)
+  const found = matchPlain(info, plain)
+  if (found) return found
+  const stripped = stripDedup(plain)
+  if (!stripped || stripped === plain) return undefined
+  return matchPlain(info, stripped)
 }
 
 /**
@@ -893,7 +1082,7 @@ export function memoryPlanFor(
   }
   const plan = new Map<number, MemoryPlanSite>()
   for (const [name, ids] of locIds) {
-    const sub = info.subs.get(name)
+    const sub = findSubprogram(info, name)
     if (!sub?.frameBase) continue
     const vars: MemoryPlanVar[] = []
     for (const variable of sub.vars) {

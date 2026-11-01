@@ -32,6 +32,7 @@ const STRUCT = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtu
 const CONTAINERS = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/containers.cpp')
 const ASSOC = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/assoc.cpp')
 const EXPAND = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/expand.c')
+const NAMES = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/names.cpp')
 const SYSROOT = join(STACK_ROOT, 'daemonarium/reflection-toolchain/sysroot/emscripten/cache/sysroot')
 const LIBCXX = join(SYSROOT, 'lib/wasm32-emscripten/libc++-debug-noexcept.a')
 const LIBCXXABI = join(SYSROOT, 'lib/wasm32-emscripten/libc++abi-debug-noexcept.a')
@@ -411,6 +412,27 @@ describe('dwarf source lines', function () {
     expect(timeline, run.text).to.match(/s = \[1, 2, 4\]/)
     expect(timeline, run.text).to.match(/u = \{[^}\n]*1: 2/)
     expect(timeline, run.text).to.match(/u = \{[^}\n]*3: 4/)
+  })
+
+  it('prints a derived field, a string vector, a tuple, an optional, and a pointer', async function () {
+    this.timeout(120_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(wasmDeterminismBin())) {
+      this.skip()
+      return
+    }
+    const original = await compileContainersFrom(NAMES)
+    const traced = instrumentTrace(original, true, true, true, true)
+    const run = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), true)
+    expect(run.result, run.text).to.equal(3 + 9 + 2 + 1 + 7 + 8 + 11 + 9 + 1)
+    const timeline = run.text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    expect(timeline, run.text).to.match(/child\.base = 3|base: 3/)
+    expect(timeline, run.text).to.match(/child\.extra = 9|extra: 9/)
+    expect(timeline, run.text).to.match(/s = "hi"/)
+    expect(timeline, run.text).to.match(/words = \[[^\]]*hi/)
+    expect(timeline, run.text).to.match(/tup = [^\n]*\b7\b/)
+    expect(timeline, run.text).to.match(/tup = [^\n]*\b8\b/)
+    expect(timeline, run.text).to.match(/opt = [^\n]*\b11\b/)
+    expect(timeline, run.text).to.match(/__ptr_: 0x[0-9a-f]*[1-9a-f][0-9a-f]*/)
   })
 
   it('follows one variable on one line and stops on a repeated pointer', async function () {

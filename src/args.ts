@@ -30,6 +30,7 @@ export interface CliArgs {
   traceExpands: TraceExpand[]
   traceDepth: number
   traceSelection: TraceSelection
+  traceFiles: string[]
 }
 
 export class CliUsageError extends Error {
@@ -45,6 +46,7 @@ export function usage(): string {
     '         [--trace-lines] [--trace-locals] [--trace-globals] [--trace-stores] [--trace-changed]',
     '         [--trace-expand=file:line:name[:depth]] [--trace-depth=N]',
     '         [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
+    '         [--trace-file=name]',
     '',
     'Replays a recording and prints the event timeline.',
     '--trace instruments the module and prints the function/block trace.',
@@ -62,6 +64,7 @@ export function usage(): string {
     '--trace-frame selects monitor frames. 4 is one frame, 1:4 is a range,',
     '4: runs through the last frame, :2 runs from the first frame through 2.',
     '--trace-request selects the process_data_event that ran that RPC request id.',
+    '--trace-file keeps trace lines from that source file. The name is a full path or a file name, and it can be repeated. Events stay. It requires --trace.',
     'Selectors replace the default and union with each other. They require --trace.',
     'Exit 0: replay finished cleanly.',
     'Exit 2: replay raised ReplayError (mismatch or trap).',
@@ -89,6 +92,7 @@ export function parseArgs(argv: string[]): CliArgs {
   let traceChanged = false
   let traceDepth: number | undefined
   const traceExpands: { file: string; line: number; name: string; depth?: number }[] = []
+  const traceFiles: string[] = []
   const traceSelection = emptyTraceSelection()
 
   for (let i = 0; i < argv.length; i++) {
@@ -148,6 +152,12 @@ export function parseArgs(argv: string[]): CliArgs {
       i = requestValue.next
       continue
     }
+    const fileValue = optionValue(argv, i, arg, '--trace-file')
+    if (fileValue) {
+      traceFiles.push(fileValue.value)
+      i = fileValue.next
+      continue
+    }
     if (arg === '--registry') {
       const value = argv[++i]
       if (!value) throw new CliUsageError('--registry needs a path')
@@ -184,8 +194,8 @@ export function parseArgs(argv: string[]): CliArgs {
     traceLines = true
     traceLocals = true
   }
-  if (!trace && (traceLines || traceLocals || traceGlobals || traceStores || traceChanged || resolvedExpands.length > 0 || traceDepth !== undefined || !isDefaultSelection(traceSelection))) {
-    throw new CliUsageError('--trace-lines, --trace-locals, --trace-globals, --trace-stores, --trace-changed, --trace-expand, --trace-depth, --trace-startup, --trace-frame, and --trace-request require --trace')
+  if (!trace && (traceLines || traceLocals || traceGlobals || traceStores || traceChanged || resolvedExpands.length > 0 || traceDepth !== undefined || traceFiles.length > 0 || !isDefaultSelection(traceSelection))) {
+    throw new CliUsageError('--trace-lines, --trace-locals, --trace-globals, --trace-stores, --trace-changed, --trace-expand, --trace-depth, --trace-startup, --trace-frame, --trace-request, and --trace-file require --trace')
   }
   return {
     path,
@@ -200,6 +210,7 @@ export function parseArgs(argv: string[]): CliArgs {
     traceExpands: resolvedExpands,
     traceDepth: depthCap,
     traceSelection,
+    traceFiles,
   }
 }
 

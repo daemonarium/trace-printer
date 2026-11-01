@@ -367,7 +367,31 @@ addresses it has already seen. A second pointer to one of those addresses
 prints `0xADDR cycle` and is not read again. One expansion stops at 32
 nodes. An expand that matches no location prints one stderr line and replay
 continues. `expand.c` shows `head = { value: 1, next: { value: 2, next: 0x… cycle } }`
-at depth 4, and only one hop at depth 1. A mature DWARF reader (D) stays open.
+at depth 4, and only one hop at depth 1.
+
+A C++ loc-map name is the Binaryen spelling, so `run()` is stored as
+`run\28\29`. The printer unescapes it and joins `DW_AT_name` or the linkage
+name. One subprogram of that name wins. Several overloads are compared with
+the formal types, after const, volatile, restrict, and typedef are removed.
+No matching overload gets a memory plan. `fn=` prints the unescaped name.
+Call-frame identity stays on the raw loc-map name. `containerOf` classifies
+the outer template, after one `std::__2::` or `std::` prefix, so
+`vector<string>` is a vector of 12-byte elements and not a string. A short
+string element is read from those bytes. A long one prints `0xADDR/len`.
+Nested container buffers are not walked. Unions share the struct path,
+including members that overlap. Nested type DIEs are collected, and method
+subprograms stay out of the function map. A second pass copies non-virtual
+base members in at the base offset. An empty base adds nothing, and a base
+with `DW_AT_virtuality` set is skipped. `tuple` and `optional` stay structs.
+`unique_ptr` shows `__ptr_` as an address; the pointee still needs
+`--trace-expand`. A value written by a callee is printed again on the next
+line of the caller when the bytes differ. `names.cpp` shows `child.base`,
+`s = "hi"`, `words = ["hi"]`, `7` and `8` in the tuple, and `11` in the
+optional. `play()` returns 50. Repeatable `--trace-file=name` requires
+`--trace`. The name matches the full loc-map path or the file name, the
+same way `--trace-expand` does. A trace line that matches none is dropped,
+including a line with no file. The event timeline and `messages:` stay
+whole. A mature DWARF reader (D) stays open. `--trace-window` stays open.
 
 ### 4.5 Reuse, do not fork, the replay runtime
 

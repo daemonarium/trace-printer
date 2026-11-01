@@ -5,7 +5,15 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { containerOf, memoryPlanFor, readDwarf, typeByteSize } from '../../src/dwarfReader.js'
+import {
+  containerOf,
+  findSubprogram,
+  memoryPlanFor,
+  readDwarf,
+  typeByteSize,
+  type DwarfInfo,
+  type DwarfSubprogram,
+} from '../../src/dwarfReader.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const STACK_ROOT = join(__dirname, '../../../../..')
@@ -147,6 +155,78 @@ describe('dwarf reader', function () {
       keySize: 4,
       valueOffset: 4,
     })
+  })
+
+  it('joins an escaped C++ name and leaves a mismatched overload without a plan', () => {
+    const sized: DwarfSubprogram = {
+      name: 'operator new',
+      frameBase: { kind: 'local', index: 0 },
+      vars: [{ name: 'size', type: 1, loc: { kind: 'fbreg', offset: 0 } }],
+      formals: [{ type: 1 }],
+    }
+    const aligned: DwarfSubprogram = {
+      name: 'operator new',
+      frameBase: { kind: 'local', index: 0 },
+      vars: [{ name: 'size', type: 1, loc: { kind: 'fbreg', offset: 0 } }],
+      formals: [{ type: 2 }],
+    }
+    const run: DwarfSubprogram = {
+      name: 'run',
+      frameBase: { kind: 'local', index: 0 },
+      vars: [{ name: 'n', type: 2, loc: { kind: 'fbreg', offset: 4 } }],
+      formals: [],
+    }
+    const info: DwarfInfo = {
+      types: new Map([
+        [1, { kind: 'base', name: 'unsigned long', encoding: 7, byteSize: 4 }],
+        [2, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+      ]),
+      subs: new Map([
+        ['operator new', aligned],
+        ['run', run],
+        ['_ZL3runv', run],
+      ]),
+      byName: new Map([
+        ['operator new', [sized, aligned]],
+        ['run', [run]],
+      ]),
+    }
+    expect(findSubprogram(info, 'run\\28\\29')).to.equal(run)
+    expect(findSubprogram(info, 'run\\28\\29_2')).to.equal(run)
+    expect(findSubprogram(info, '_ZL3runv')).to.equal(run)
+    expect(findSubprogram(info, 'operator new\\28unsigned\\20long\\29')).to.equal(sized)
+    expect(findSubprogram(info, 'operator new\\28int\\29')).to.equal(aligned)
+    expect(findSubprogram(info, 'operator new\\28nope\\29')).to.equal(undefined)
+    expect(memoryPlanFor(info, [{ locId: 1, functionName: 'operator new\\28nope\\29' }]).size).to.equal(0)
+    expect(memoryPlanFor(info, [{ locId: 2, functionName: 'run\\28\\29' }]).size).to.equal(1)
+  })
+
+  it('treats vector of string as a vector and copies base members', async function () {
+    this.timeout(60_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(LIBCXXABI)) {
+      this.skip()
+      return
+    }
+    const info = readDwarf(await compileContainers(join(FIXTURES, 'names.cpp')))
+    expect(info).to.be.ok
+    const run = findSubprogram(info!, 'run\\28\\29')
+    const vars = new Map((run?.vars ?? []).map((variable) => [variable.name, variable]))
+    const child = info!.types.get(vars.get('child')!.type)
+    expect(child?.kind).to.equal('struct')
+    if (child?.kind === 'struct') {
+      const members = new Map(child.members.map((member) => [member.name, member.offset]))
+      expect(members.get('base')).to.equal(0)
+      expect(members.get('extra')).to.equal(4)
+    }
+    expect(containerOf(info!, vars.get('words')!.type)).to.deep.equal({
+      layout: 'libcxx-vector',
+      elementSize: 12,
+    })
+    const bits = [...info!.types.values()].find((type) => type.kind === 'struct' && type.name === 'Bits')
+    expect(bits?.kind).to.equal('struct')
+    if (bits?.kind === 'struct') {
+      expect(bits.members.map((member) => member.offset)).to.deep.equal([0, 0])
+    }
   })
 })
 

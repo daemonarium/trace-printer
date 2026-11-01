@@ -10,7 +10,16 @@ import type {
   RecordingDump,
   ReplayState,
 } from '@daemonarium/replay'
-import { containerOf, typeByteSize, type DwarfInfo, type DwarfType, type DwarfVar } from './dwarfReader.js'
+import {
+  containerOf,
+  findSubprogram,
+  sourceFileMatches,
+  typeByteSize,
+  unescapeWasmName,
+  type DwarfInfo,
+  type DwarfType,
+  type DwarfVar,
+} from './dwarfReader.js'
 import { SourceIndex, sourceCodeLine, sourceWidth } from './sourceLines.js'
 import { isSelectedFrame, type ResolvedTraceFrames } from './traceSelection.js'
 
@@ -94,6 +103,8 @@ export interface ReportInput {
   traceSelectionLabel?: string
   /** Stores print on the line that wrote them. A value that is only read prints once. */
   traceChanged?: boolean
+  /** When set, a trace line whose file matches none of these is left out. */
+  traceFiles?: string[]
 }
 
 export function classifyOutcome(input: ReportInput): ReplayOutcome {
@@ -266,7 +277,8 @@ export function formatLocalValue(local: TraceLocalPrint): string {
 }
 
 export function traceLine(entry: TraceReportEntry): string {
-  const fn = entry.functionName.length > 0 ? entry.functionName : '?'
+  const raw = entry.functionName.length > 0 ? entry.functionName : '?'
+  const fn = raw === '?' ? raw : unescapeWasmName(raw)
   const block = entry.blockName.length > 0 ? entry.blockName : `#${entry.instructionOffset}`
   return `trace: fn=${fn} block=${block}${sourceSuffix(entry)}`
 }
@@ -352,6 +364,18 @@ function formatNode(node: ValueNode): string {
   return `[${node.items.map(formatNode).join(', ')}]`
 }
 
+/** Short libc++ string from the 12-byte object. A long one is an address and a length. */
+function stringObjectText(bytes: Uint8Array): string {
+  const long = (bytes[11]! & 0x80) !== 0
+  if (!long) {
+    const size = Math.min(bytes[11]! & 0x7f, 11)
+    return quoteString(bytes.subarray(0, size))
+  }
+  const addr = readU32Bytes(bytes.subarray(0, 4))
+  const len = readU32Bytes(bytes.subarray(4, 8))
+  return `0x${addr.toString(16)}/${len}`
+}
+
 function quoteString(bytes: Uint8Array): string {
   let text = '"'
   for (const byte of bytes) {
@@ -392,13 +416,18 @@ export function renderContainer(
   typeRef: number,
   image: Uint8Array | undefined,
   truncated?: boolean,
-  expand?: ExpandView
+  expand?: ExpandView,
+  objectBytes?: Uint8Array
 ): string | undefined {
   const container = containerOf(info, typeRef)
-  if (!container || !image) return undefined
+  if (!container) return undefined
   if (container.layout === 'libcxx-string') {
-    return `${quoteString(image)}${truncated ? '...' : ''}`
+    if (image && image.length > 0) return `${quoteString(image)}${truncated ? '...' : ''}`
+    if (objectBytes && objectBytes.length >= 12) return stringObjectText(objectBytes)
+    if (image) return quoteString(image)
+    return undefined
   }
+  if (!image) return undefined
   const element = unwrapType(info, typeRef)
   const param = element?.kind === 'struct' ? element.params?.[0] : undefined
   const elementSize = container.elementSize ?? 0
@@ -455,7 +484,7 @@ function renderNode(
   truncated?: boolean,
   expand?: ExpandView
 ): ValueNode {
-  const containerText = renderContainer(info, typeRef, image, truncated, expand)
+  const containerText = renderContainer(info, typeRef, image, truncated, expand, bytes)
   if (containerText !== undefined) return { kind: 'scalar', text: containerText }
   const type = unwrapType(info, typeRef)
   if (!type) return { kind: 'scalar', text: readSignedBytes(bytes, bytes.length).toString() }
@@ -552,7 +581,7 @@ export function renderValue(
 }
 
 function namedVariables(info: DwarfInfo, entry: TraceReportEntry): VariablePrint[] {
-  const sub = info.subs.get(entry.functionName)
+  const sub = findSubprogram(info, entry.functionName)
   if (!sub || sub.vars.length === 0) return []
   const prints: VariablePrint[] = []
   const push = (
@@ -613,7 +642,7 @@ function fallbackVariables(entry: TraceReportEntry): VariablePrint[] {
 }
 
 export function variablePrints(entry: TraceReportEntry, dwarf: DwarfInfo | undefined): VariablePrint[] {
-  const sub = dwarf?.subs.get(entry.functionName)
+  const sub = dwarf ? findSubprogram(dwarf, entry.functionName) : undefined
   if (sub && sub.vars.length > 0) return namedVariables(dwarf!, entry)
   return fallbackVariables(entry)
 }
@@ -640,7 +669,8 @@ interface CallFrame {
   functionName: string
   entryLocId: number
   opened: boolean
-  seen: Set<string>
+  /** Last full value printed. `true` means a store already named this variable. */
+  seen: Map<string, string | true>
 }
 
 interface CallStack {
@@ -669,7 +699,7 @@ function activeCall(stack: CallStack, entry: TraceReportEntry): CallFrame {
       functionName: entry.functionName,
       entryLocId: entry.locId,
       opened: false,
-      seen: new Set(),
+      seen: new Map(),
     }
     frames.push(frame)
     return frame
@@ -689,7 +719,7 @@ function sameImage(left: Uint8Array | undefined, right: Uint8Array | undefined):
 /** End-of-line container image, when it differs from the snapshot at the start of the line. */
 function promoteContainerPosts(entry: TraceReportEntry, info: DwarfInfo | undefined): void {
   if (!info) return
-  const sub = info.subs.get(entry.functionName)
+  const sub = findSubprogram(info, entry.functionName)
   if (!sub) return
   const posts: TraceStorePrint[] = []
   for (const variable of sub.vars) {
@@ -722,13 +752,15 @@ function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack
   const frame = activeCall(stack, entry)
   const writes = storePrints(entry)
   const written = new Set((entry.stores ?? []).map((store) => store.name))
-  for (const name of written) frame.seen.add(name)
+  for (const name of written) frame.seen.set(name, true)
   const shown = [...writes]
+  // A callee can change the bytes without a store in this function. Print the new value once.
   for (const variable of vars) {
-    if (frame.seen.has(variable.name)) continue
-    if (isBlankContainer(variable)) continue
+    const previous = frame.seen.get(variable.name)
+    if (previous === true || previous === variable.value) continue
+    if (previous === undefined && isBlankContainer(variable)) continue
     shown.push(variable)
-    frame.seen.add(variable.name)
+    frame.seen.set(variable.name, variable.value)
   }
   frame.opened = true
   return shown
@@ -792,8 +824,16 @@ export function formatGlobalValue(global: TraceGlobalPrint): string {
   return `${index}i64 ${signed64(global.bits)}`
 }
 
-function printedTrace(entries: TraceReportEntry[], frames: ResolvedTraceFrames | undefined): TraceReportEntry[] {
-  return entries.filter((entry) => isSelectedFrame(frames, entry.frameIndex))
+function printedTrace(
+  entries: TraceReportEntry[],
+  frames: ResolvedTraceFrames | undefined,
+  files?: string[]
+): TraceReportEntry[] {
+  return entries.filter((entry) => {
+    if (!isSelectedFrame(frames, entry.frameIndex)) return false
+    if (!files || files.length === 0) return true
+    return files.some((file) => sourceFileMatches(entry.file, file))
+  })
 }
 
 interface RenderedTrace {
@@ -803,7 +843,7 @@ interface RenderedTrace {
 }
 
 function renderTrace(input: ReportInput): RenderedTrace {
-  const printed = printedTrace(input.trace ?? [], input.traceFrames)
+  const printed = printedTrace(input.trace ?? [], input.traceFrames, input.traceFiles)
   const sources = new SourceIndex()
   const width = sourceWidth(printed.flatMap((entry) => {
     return sources.lookup(entry.file, entry.line) ? [entry.line] : []
@@ -863,10 +903,11 @@ function renderTrace(input: ReportInput): RenderedTrace {
 
 function traceSection(input: ReportInput): string[] {
   const entries = input.trace ?? []
-  const printed = printedTrace(entries, input.traceFrames).length
+  const printed = printedTrace(entries, input.traceFrames, input.traceFiles).length
   const omitted = entries.length - printed
   const explicit = input.traceFrames && input.traceFrames !== 'default'
-  if (!explicit) {
+  const fileFilter = (input.traceFiles?.length ?? 0) > 0
+  if (!explicit && !fileFilter) {
     return ['trace:', `printed: ${printed} block entries, omitted startup: ${omitted}`]
   }
   const name = input.traceSelectionLabel ? ` (${input.traceSelectionLabel})` : ''
@@ -935,7 +976,7 @@ export function formatReportJson(input: ReportInput): string {
         : null),
     timeline: rendered.timeline,
     messages: reportMessages(input),
-    trace: input.trace ? printedTrace(input.trace, input.traceFrames).map((entry) => ({
+    trace: input.trace ? printedTrace(input.trace, input.traceFrames, input.traceFiles).map((entry) => ({
       frameIndex: entry.frameIndex,
       locId: entry.locId,
       functionName: entry.functionName,

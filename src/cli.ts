@@ -28,6 +28,7 @@ import { CliUsageError, defaultRegistryPath, parseArgs, usage } from './args.js'
 import {
   applyExpands,
   containerOf,
+  findSubprogram,
   memoryPlanFor,
   pointeeType,
   pointerFollowBytes,
@@ -224,7 +225,7 @@ function describeStore(
   globalLog: TraceGlobalEvent[],
   memoryLog: TraceMemoryEvent[]
 ): TraceStorePrint | undefined {
-  const sub = dwarf.subs.get(entry.functionName)
+  const sub = findSubprogram(dwarf, entry.functionName)
   const site = memoryPlan.get(store.locId)
   if (!sub || !site) return undefined
   const base = frameBaseFromLogs(site, store.seq, store.frameIndex, localLog, globalLog)
@@ -443,6 +444,7 @@ export async function main(argv: string[]): Promise<number> {
       ? selectionLabel(args.traceSelection)
       : undefined,
     traceChanged: args.traceChanged,
+    traceFiles: args.traceFiles,
   }
   const text = args.format === 'json' ? formatReportJson(input) : formatReport(input)
   process.stdout.write(text)

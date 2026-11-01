@@ -11,6 +11,7 @@ import {
   exitCodeFor,
   formatReport,
   formatReportJson,
+  renderContainer,
   type ReportInput,
 } from '../../src/report.js'
 import { resolveTraceFrames } from '../../src/traceSelection.js'
@@ -173,6 +174,104 @@ describe('formatReport', () => {
     }
     expect(json.trace[0]).to.include({ file: '/tmp/src/calc.c', line: 11, column: 3 })
     expect(json.trace[0]!.text).to.equal('trace: fn=calc block=block calc.c:11')
+  })
+
+  it('prints an escaped function name with the escapes undone', () => {
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [{
+        frameIndex: 0,
+        locId: 1,
+        functionName: 'run\\28\\29',
+        blockName: '',
+        instructionOffset: 2,
+        file: '',
+        line: 0,
+        column: 0,
+        manaUsed: 0,
+      }],
+    })
+    expect(formatReport(report)).to.include('trace: fn=run() block=#2')
+  })
+
+  it('drops trace lines from other files and keeps the event frame', () => {
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      traceFiles: ['probe.cpp'],
+      trace: [
+        {
+          frameIndex: 0,
+          locId: 1,
+          functionName: 'run',
+          blockName: '',
+          instructionOffset: 1,
+          file: '/tmp/src/probe.cpp',
+          line: 4,
+          column: 1,
+          manaUsed: 0,
+        },
+        {
+          frameIndex: 0,
+          locId: 2,
+          functionName: 'destroy',
+          blockName: '',
+          instructionOffset: 2,
+          file: '/tmp/string',
+          line: 9,
+          column: 1,
+          manaUsed: 0,
+        },
+        {
+          frameIndex: 0,
+          locId: 3,
+          functionName: 'bare',
+          blockName: '',
+          instructionOffset: 3,
+          file: '',
+          line: 0,
+          column: 0,
+          manaUsed: 0,
+        },
+      ],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('process_data_event')
+    expect(text).to.include('fn=run')
+    expect(text).to.not.include('fn=destroy')
+    expect(text).to.not.include('fn=bare')
+    const json = JSON.parse(formatReportJson(report)) as {
+      trace: { functionName: string }[]
+      timeline: string[]
+    }
+    expect(json.trace.map((entry) => entry.functionName)).to.deep.equal(['run'])
+    expect(json.timeline.join('\n')).to.include('process_data_event')
+  })
+
+  it('prints a short string from the 12-byte object', () => {
+    const stringType = 2
+    const info = {
+      types: new Map([
+        [stringType, {
+          kind: 'struct' as const,
+          name: 'std::__2::basic_string<char, std::__2::char_traits<char>, std::__2::allocator<char>>',
+          byteSize: 12,
+          members: [],
+        }],
+      ]),
+      subs: new Map(),
+    }
+    const bytes = new Uint8Array(12)
+    bytes[0] = 0x68
+    bytes[1] = 0x69
+    bytes[11] = 2
+    expect(renderContainer(info, stringType, undefined, false, undefined, bytes)).to.equal('"hi"')
+    const long = new Uint8Array(12)
+    long[0] = 0x10
+    long[4] = 6
+    long[11] = 0x80
+    expect(renderContainer(info, stringType, undefined, false, undefined, long)).to.equal('0x10/6')
   })
 
   it('prints raw local values under the trace line', () => {
@@ -908,6 +1007,17 @@ describe('parseArgs', () => {
     expect(args.traceSelection.requests).to.have.length(0)
   })
 
+  it('accepts a repeated --trace-file', () => {
+    const args = parseArgs([
+      'rec.waosrec',
+      '--trace',
+      '--trace-file=probe.cpp',
+      '--trace-file',
+      'other.cpp',
+    ])
+    expect(args.traceFiles).to.deep.equal(['probe.cpp', 'other.cpp'])
+  })
+
   it('parses startup, frame ranges, and request ids', () => {
     const args = parseArgs([
       'rec.waosrec',
@@ -932,6 +1042,7 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['rec.waosrec', '--trace-expand=a.c:1:p'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-depth=4'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-frame=1'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-file=probe.cpp'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-frame='])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-request=nope'])).to.throw(CliUsageError)
   })

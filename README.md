@@ -53,6 +53,7 @@ npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace -
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-locals
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-globals
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-lines --trace-changed
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-file=names.cpp
 ```
 
 `--trace` needs a built `wasmDeterminism` binary
@@ -117,6 +118,14 @@ Emscripten libc++ `std::string` and `std::vector<int>` print as values, for exam
 ```text
   fillMap(m);                        m = {1: 2, 3: 4}
 ```
+
+A C++ function whose loc-map name is `run\28\29` prints `fn=run()`. A base field prints on the line that stored it.
+
+```text
+  child.base = 3;                    child.base = 3
+```
+
+`--trace-file=names.cpp` keeps trace lines from that file. The event timeline stays.
 
 `--trace-expand=expand.c:18:head` follows that variable's pointers on that line. `--trace-depth=4` is how far. A pointer already visited prints `0x103f0 cycle`.
 
@@ -230,7 +239,9 @@ criterion is met.
   prints each store on the line that wrote it. libc++ `string` / `vector`
   print as `s = "hi"` and `v = [1, 2, 4]`. `map`, `set`, and `unordered_map`
   print their elements. `--trace-expand` follows one variable deeper on one
-  line. A mature DWARF reader (D) is still open.
+  line. A loc-map name such as `run\28\29` joins the DWARF subprogram, a
+  non-virtual base contributes its fields, and `--trace-file` keeps trace
+  lines from that file. A mature DWARF reader (D) is still open.
   No C++ expression interpreter (`PRD.md` Phase 3)
 - [ ] **10. Polish** — usage, exit codes, `--trace`, and the tests are in
   place. `--no-trace` and `--trace-window N` are still open

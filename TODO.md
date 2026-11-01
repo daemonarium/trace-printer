@@ -198,6 +198,17 @@ a release-built fixture falls back to function / block ids.
 - [x] `--trace-expand=file:line:name` and `--trace-depth=N`. A repeated
   pointer prints `cycle`. `expand.c` shows one hop at depth 1 and the
   cycle at depth 4
+- [x] Loc-map `\xx` names join DWARF (`run\28\29` → `run`). An overload
+  whose formal types do not match gets no plan. `fn=` prints the
+  unescaped name
+- [x] `containerOf` matches the outer template. `vector<string>` is a
+  vector of 12-byte elements. A short string element prints from those
+  bytes
+- [x] Unions, nested types, and non-virtual bases. `names.cpp` shows
+  `base` and `extra`, `7` and `8` in the tuple, and `11` in the optional.
+  `unique_ptr` shows an address
+- [x] `--trace-file` keeps trace lines from that file. The event timeline
+  stays
 - [ ] (later) Try D: feed the walker from LLVM, libdw, or gimli
 
 **Done when:** a `-g` fixture prints source-named locals at trace points,
