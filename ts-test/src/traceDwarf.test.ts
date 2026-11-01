@@ -435,6 +435,21 @@ describe('dwarf source lines', function () {
     expect(timeline, run.text).to.match(/__ptr_: 0x[0-9a-f]*[1-9a-f][0-9a-f]*/)
   })
 
+  it('keeps aligned_alloc on its own lines when a header row covers the address', async function () {
+    this.timeout(120_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(wasmDeterminismBin())) {
+      this.skip()
+      return
+    }
+    const traced = instrumentTrace(await compileContainersFrom(NAMES), true)
+    const map = readTraceLocMap(traced)
+    const rows = (map?.entries ?? []).filter((entry) => entry.functionName === 'aligned_alloc')
+    const lines = new Set(rows.filter((entry) => entry.file.endsWith('names.cpp')).map((entry) => entry.line))
+    expect([...lines].sort((left, right) => left - right)).to.include.members([21, 22, 23])
+    const header = rows.filter((entry) => entry.file.includes('/string') || entry.file.includes('find_end.h'))
+    expect(header.map((entry) => `${entry.file}:${entry.line}`)).to.deep.equal([])
+  })
+
   it('follows one variable on one line and stops on a repeated pointer', async function () {
     this.timeout(60_000)
     if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(wasmDeterminismBin())) {

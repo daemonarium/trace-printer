@@ -107,7 +107,9 @@ original expression's `file:line:column` and writes that line back at the
 expression's new address. The loc map copies that location. The lookup is
 the original expression, not the address of the inserted `call $wad__trace`
 or `call $wad__useGas` (`llvm-objdump -l` smears a neighboring line onto
-those calls).
+those calls). Line rows stay inside their compile unit and keep the
+full DWARF address, so a header row at the same offset does not take the
+user's line.
 
 The printer keeps `trace: fn=<name> block=<name>`. When the source file
 from the loc map is readable, it prints `source: <path relative to the
@@ -384,8 +386,10 @@ parameter's wasm local is used only on the first trace of that call (a
 later line reads the frame slot; an unnamed parameter stays `local N`).
 A snapshot from before the variable's declaration line is not printed. A
 snapshot that changes without a store in the function is printed on the
-previous line of that call. A pointer to a base type stays the address;
-the byte behind it is not a new value of the pointer. A template in the name (`f<int>`)
+previous line of that call. A pointer to a 1-byte base type stays the
+address; a pointer to a wider base type dereferences one level. A store
+whose location fell in another file is printed on that function's own
+line. A template in the name (`f<int>`)
 is cut off before the `DW_AT_name` lookup. The `findSubprogram` result is
 cached for that module. `containerOf` classifies
 the outer template, after one `std::__2::` or `std::` prefix, so

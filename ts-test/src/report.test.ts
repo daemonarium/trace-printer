@@ -670,6 +670,48 @@ describe('formatReport', () => {
     expect(text).to.not.include('s = 104')
   })
 
+  it('prints the integer behind an int pointer', () => {
+    const intType = 1
+    const pointerType = 2
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const read = {
+      name: 'read',
+      vars: [{ name: 'p', type: pointerType, loc: { kind: 'fbreg' as const, offset: 12 } }],
+      formals: [{ type: pointerType }],
+    }
+    const dwarf = {
+      types: new Map([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+        [pointerType, { kind: 'pointer', type: intType, byteSize: 4 }],
+      ]),
+      subs: new Map([['read', read]]),
+    }
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      trace: [{
+        frameIndex: 0,
+        locId: 1,
+        functionName: 'read',
+        blockName: '',
+        instructionOffset: 1,
+        file: '',
+        line: 0,
+        column: 0,
+        manaUsed: 0,
+        memory: [{ offset: 12, bytes: i32(0x100), follow: i32(9) }],
+      }],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('p = 9')
+    expect(text).to.not.include('p = 0x100')
+  })
+
   it('prints only the struct field that changed when asked', () => {
     const intType = 1
     const pointType = 2

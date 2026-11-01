@@ -216,6 +216,24 @@ function pointerAddress(
   return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true)
 }
 
+function oneByteBasePointer(info: DwarfInfo, typeRef: number): boolean {
+  const pointee = pointeeType(info, typeRef)
+  if (pointee === undefined || typeByteSize(info, pointee) !== 1) return false
+  let ref = pointee
+  const seen = new Set<number>()
+  while (!seen.has(ref)) {
+    seen.add(ref)
+    const type = info.types.get(ref)
+    if (!type) return false
+    if (type.kind === 'typedef') {
+      ref = type.type
+      continue
+    }
+    return type.kind === 'base'
+  }
+  return false
+}
+
 function describeStore(
   entry: TraceReportEntry,
   store: TraceStoreEvent,
@@ -243,14 +261,16 @@ function describeStore(
       const inBuffer = !!span && store.addr >= span.addr && store.addr < span.addr + span.size
       if (inObject || inBuffer) {
         const value = renderContainer(dwarf, variable.type, store.image, store.truncated)
-        if (value !== undefined) return { name: variable.name, fieldPath: [], value }
+        if (value !== undefined) return { name: variable.name, fieldPath: [], value, slot: true, declLine: variable.declLine }
       }
     }
     let fieldOffset: number | undefined
     let typeRef = variable.type
+    let slot = true
     if (byteSize > 0 && store.addr >= start && store.addr < start + byteSize) {
       fieldOffset = store.addr - start
     } else if (pointerFollowBytes(dwarf, variable.type) > 0) {
+      slot = false
       const pointee = pointerAddress(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq)
       const follow = pointerFollowBytes(dwarf, variable.type)
       const pointeeTypeRef = pointeeType(dwarf, variable.type)
@@ -262,13 +282,67 @@ function describeStore(
     if (fieldOffset === undefined) continue
     const field = resolveField(dwarf, typeRef, fieldOffset)
     if (!field) continue
+    const follow = slot && oneByteBasePointer(dwarf, variable.type) ? undefined : store.follow
     return {
       name: variable.name,
       fieldPath: field.path,
-      value: renderStoredBits(dwarf, field.typeRef, store.bits, store.size, store.follow),
+      value: renderStoredBits(dwarf, field.typeRef, store.bits, store.size, follow),
+      slot,
+      declLine: variable.declLine,
     }
   }
   return undefined
+}
+
+/** First file a function is traced in. Later line-table smears stay in other files. */
+function homeFiles(entries: TraceReportEntry[]): Map<string, string> {
+  const home = new Map<string, string>()
+  for (const entry of entries) {
+    if (!entry.functionName || !entry.file || home.has(entry.functionName)) continue
+    home.set(entry.functionName, entry.file)
+  }
+  return home
+}
+
+/**
+ * A store whose loc points at a smeared header line belongs on the preceding
+ * trace of that call in the function's own file.
+ */
+function storeEntryIndex(
+  entries: TraceReportEntry[],
+  traceLog: TraceLogEntry[],
+  index: number,
+  storeSeq: number,
+  home: Map<string, string>,
+  declLine: number | undefined
+): number {
+  const entry = entries[index]
+  if (!entry) return index
+  const file = home.get(entry.functionName)
+  if (!file || !entry.file || entry.file === file) return index
+  let back = -1
+  for (let cursor = index - 1; cursor >= 0; cursor--) {
+    const prev = entries[cursor]
+    const trace = traceLog[cursor]
+    if (!prev || !trace || trace.seq > storeSeq) continue
+    if (prev.frameIndex !== entry.frameIndex) break
+    if (prev.functionName !== entry.functionName || prev.file !== file) continue
+    back = cursor
+    break
+  }
+  const backLine = back >= 0 ? entries[back]!.line : 0
+  const tooEarly = declLine !== undefined && backLine > 0 && backLine < declLine
+  if (back >= 0 && !tooEarly) return back
+  if (declLine !== undefined) {
+    for (let cursor = index + 1; cursor < entries.length; cursor++) {
+      const next = entries[cursor]
+      if (!next || next.frameIndex !== entry.frameIndex) break
+      if (next.functionName !== entry.functionName) break
+      if (next.file !== file) continue
+      if (next.line === 0 || next.line >= declLine) return cursor
+    }
+  }
+  return back >= 0 ? back : index
 }
 
 function attachStores(
@@ -282,15 +356,20 @@ function attachStores(
   memoryLog: TraceMemoryEvent[]
 ): void {
   const buckets: TraceStorePrint[][] = entries.map(() => [])
+  const home = homeFiles(entries)
   let traceAt = 0
   for (const store of storeLog) {
     const found = traceIndexFor(traceLog, traceAt, store)
     traceAt = found.traceAt
     if (found.index < 0) continue
-    const entry = entries[found.index]
-    if (!entry) continue
-    const print = describeStore(entry, store, dwarf, memoryPlan, localLog, globalLog, memoryLog)
-    if (print) buckets[found.index]!.push(print)
+    const described = entries[found.index]
+    if (!described) continue
+    const print = describeStore(described, store, dwarf, memoryPlan, localLog, globalLog, memoryLog)
+    if (!print) continue
+    const index = print.slot === false
+      ? found.index
+      : storeEntryIndex(entries, traceLog, found.index, store.seq, home, print.declLine)
+    buckets[index]!.push(print)
   }
   entries.forEach((entry, index) => {
     const stores = buckets[index] ?? []

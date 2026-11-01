@@ -80,6 +80,10 @@ export interface TraceStorePrint {
   name: string
   fieldPath: string[]
   value: string
+  /** True when the store wrote the variable itself, not the bytes it points at. Omitted from JSON. */
+  slot?: boolean
+  /** DW_AT_decl_line of that variable. Omitted from JSON. */
+  declLine?: number
 }
 
 export interface VariablePrint {
@@ -587,9 +591,10 @@ function pointedFollow(info: DwarfInfo, variable: DwarfVar, follow: Uint8Array |
   if (!follow || follow.length === 0) return undefined
   const type = unwrapType(info, variable.type)
   if (type?.kind !== 'pointer') return follow
-  // A char behind the pointer is not a new value of the pointer.
-  const pointee = unwrapType(info, type.type)
-  if (pointee?.kind === 'base') return undefined
+  const pointeeRef = type.type
+  const pointee = unwrapType(info, pointeeRef)
+  // A char behind the pointer is string content, not a new value of the pointer.
+  if (pointee?.kind === 'base' && typeByteSize(info, pointeeRef) === 1) return undefined
   return follow
 }
 

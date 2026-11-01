@@ -205,7 +205,10 @@ a release-built fixture falls back to function / block ids.
   `void*` parameter matches, and the wasm local is used only on the first
   trace of the call. A variable is not printed before its declaration, and
   a snapshot change without a store is printed on the previous line.
-  A pointer to a base type stays the address
+  A pointer to a 1-byte base type stays the address; a wider base type
+  dereferences one level. A store located in another file is printed on
+  the function's own line. An inlined header row does not replace the
+  compile unit's line
 - [x] `containerOf` matches the outer template. `vector<string>` is a
   vector of 12-byte elements. A short string element prints from those
   bytes
