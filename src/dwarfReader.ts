@@ -740,6 +740,17 @@ function outerCppName(name: string): string {
   return name
 }
 
+export type LibcxxValueKind = 'tuple' | 'optional' | 'unique-ptr'
+
+/** tuple, optional, and unique_ptr print as values. A nested name stays a field. */
+export function libcxxValueKind(name: string): LibcxxValueKind | undefined {
+  const outer = outerCppName(name)
+  if (outer.startsWith('tuple<')) return 'tuple'
+  if (outer.startsWith('optional<')) return 'optional'
+  if (outer.startsWith('unique_ptr<')) return 'unique-ptr'
+  return undefined
+}
+
 function isLibcxxString(name: string): boolean {
   return outerCppName(name).startsWith('basic_string<char')
 }
@@ -1147,6 +1158,55 @@ export function findSubprogram(info: DwarfInfo, functionName: string): DwarfSubp
   return result
 }
 
+function firstPointer(
+  info: DwarfInfo,
+  type: DwarfType,
+  base: number,
+  seen: Set<number>
+): { offset: number; pointee: number } | undefined {
+  if (type.kind !== 'struct') return undefined
+  for (const member of type.members) {
+    const child = unwrap(info, member.type)
+    if (child?.kind === 'pointer') return { offset: base + member.offset, pointee: child.type }
+  }
+  for (const member of type.members) {
+    const child = unwrap(info, member.type)
+    if (child?.kind !== 'struct' || seen.has(member.type)) continue
+    seen.add(member.type)
+    const found = firstPointer(info, child, base + member.offset, seen)
+    if (found) return found
+  }
+  return undefined
+}
+
+/** The pointer stored in a libc++ unique_ptr, through an empty compressed pair. */
+export function uniquePtrSlot(
+  info: DwarfInfo,
+  typeRef: number
+): { offset: number; pointee: number } | undefined {
+  const type = unwrap(info, typeRef)
+  if (!type || type.kind !== 'struct' || libcxxValueKind(type.name) !== 'unique-ptr') return undefined
+  return firstPointer(info, type, 0, new Set())
+}
+
+function uniquePtrExpand(info: DwarfInfo, typeRef: number, byteSize: number): ExpandField | undefined {
+  const slot = uniquePtrSlot(info, typeRef)
+  if (!slot) return undefined
+  const pointeeSize = typeByteSize(info, slot.pointee)
+  if (pointeeSize <= 0) return undefined
+  return {
+    offset: 0,
+    size: byteSize,
+    kind: 'struct',
+    fields: [{
+      offset: slot.offset,
+      size: 4,
+      kind: 'pointer',
+      fields: [{ offset: 0, size: pointeeSize, kind: 'scalar' }],
+    }],
+  }
+}
+
 /**
  * One memory-read plan per locId whose function has fbreg variables.
  * Every locId of that function shares the same frame base and variable list.
@@ -1171,6 +1231,16 @@ export function memoryPlanFor(
       if (variable.loc.kind !== 'fbreg') continue
       const byteSize = typeByteSize(info, variable.type)
       if (byteSize <= 0) continue
+      const owned = uniquePtrExpand(info, variable.type, byteSize)
+      if (owned) {
+        vars.push({
+          offset: variable.loc.offset,
+          byteSize,
+          expand: owned,
+          expandDepth: 1,
+        })
+        continue
+      }
       const follow = pointerFollowBytes(info, variable.type)
       const container = containerOf(info, variable.type)
       vars.push({

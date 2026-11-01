@@ -322,7 +322,10 @@ base is known, and prints the field on the writing line: `p.x = 5` sits on
 (`p = { x: 5, y: 7 }` on `int read(struct Point* p)`). A value that is only
 read is printed once, on its first line. Consecutive repeats of one
 source line in the same call are printed once when a repeat adds no
-value. On `dbg_echo` the store-traced
+value. `--trace-window=N` keeps the last N trace entries up to the
+failure frame, or through the last frame when the run is clean.
+`--no-trace` leaves the module uninstrumented; the later of `--trace`
+and `--no-trace` wins. On `dbg_echo` the store-traced
 module is 1266381 bytes; `traceLog` stays 39379 and `storeLog` is 44086,
 exit 0. On `dbg_fail` the size is 1266700; `traceLog` stays 41355 and
 `storeLog` is 46077, exit 2.
@@ -401,16 +404,18 @@ Nested container buffers are not walked. Unions share the struct path,
 including members that overlap. Nested type DIEs are collected, and method
 subprograms stay out of the function map. A second pass copies non-virtual
 base members in at the base offset. An empty base adds nothing, and a base
-with `DW_AT_virtuality` set is skipped. `tuple` and `optional` stay structs.
-`unique_ptr` shows `__ptr_` as an address; the pointee still needs
-`--trace-expand`. A value written by a callee is printed again on the next
-line of the caller when the bytes differ. `names.cpp` shows `child.base`,
-`s = "hi"`, `words = ["hi"]`, `7` and `8` in the tuple, and `11` in the
-optional. `play()` returns 50. Repeatable `--trace-file=name` requires
+with `DW_AT_virtuality` set is skipped. `tuple` prints `{ 7, 8 }`.
+`optional` prints its value, or `nullopt` when it is empty.
+`unique_ptr` shows the pointee, or the pointer address when that read is
+absent. A pointer inside the pointee is not followed. A value written by a
+callee is printed again on the next line of the caller when the bytes
+differ. `names.cpp` shows `child.base`,
+`s = "hi"`, `words = ["hi"]`, `tup = { 7, 8 }`, `opt = 11`, and the
+`unique_ptr` pointee. `play()` returns 50. Repeatable `--trace-file=name` requires
 `--trace`. The name matches the full loc-map path or the file name, the
 same way `--trace-expand` does. A trace line that matches none is dropped,
 including a line with no file. The event timeline and `messages:` stay
-whole. A mature DWARF reader (D) stays open. `--trace-window` stays open.
+whole. A mature DWARF reader (D) stays open.
 
 ### 4.5 Reuse, do not fork, the replay runtime
 

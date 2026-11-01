@@ -54,6 +54,8 @@ npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace -
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-globals
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-lines --trace-changed
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-file=names.cpp
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-window=40
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --no-trace
 ```
 
 `--trace` needs a built `wasmDeterminism` binary
@@ -92,6 +94,10 @@ A longer list stays on the following lines. The numbers are the values at
 the start of that trace point, so `acc += i` shows `acc` before the store
 and the next line shows the sum.
 
+`--trace-window=N` keeps the last N trace entries up to a failure, or through
+the last frame when the replay is clean. `--no-trace` turns instrumentation
+off; written after `--trace`, it wins.
+
 `--trace-changed` records each linear-memory store and prints the field on
 the line that wrote it. It also turns on local capture, so the frame base
 is known. A value that is only read, such as `read`'s parameter, is printed
@@ -108,6 +114,7 @@ from the low bytes of that store.
 ```
 
 Emscripten libc++ `std::string` and `std::vector<int>` print as values, for example `v = [1, 2, 4]`.
+`std::tuple<int, int>` prints `{ 7, 8 }`, `std::optional<int>` prints `11` or `nullopt`, and `std::unique_ptr<int>` prints the pointee.
 
 ```text
    75    fill(v);                       v = [1, 2, 4]
@@ -243,8 +250,8 @@ criterion is met.
   non-virtual base contributes its fields, and `--trace-file` keeps trace
   lines from that file. A mature DWARF reader (D) is still open.
   No C++ expression interpreter (`PRD.md` Phase 3)
-- [ ] **10. Polish** — usage, exit codes, `--trace`, and the tests are in
-  place. `--no-trace` and `--trace-window N` are still open
+- [x] **10. Polish** — usage, exit codes, `--trace`, `--no-trace`,
+  `--trace-window N`, and the tests are in place
 - [x] **11. Experiment 6 — Line-dense trace** — opt-in `--trace-lines`.
   A `-g` module records each `is_stmt` line (`acc += i`, `return`). A
   release module matches `--trace` (`PRD.md` §4.4)

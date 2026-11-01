@@ -429,10 +429,9 @@ describe('dwarf source lines', function () {
     expect(timeline, run.text).to.match(/child\.extra = 9|extra: 9/)
     expect(timeline, run.text).to.match(/s = "hi"/)
     expect(timeline, run.text).to.match(/words = \[[^\]]*hi/)
-    expect(timeline, run.text).to.match(/tup = [^\n]*\b7\b/)
-    expect(timeline, run.text).to.match(/tup = [^\n]*\b8\b/)
-    expect(timeline, run.text).to.match(/opt = [^\n]*\b11\b/)
-    expect(timeline, run.text).to.match(/__ptr_: 0x[0-9a-f]*[1-9a-f][0-9a-f]*/)
+    expect(timeline, run.text).to.match(/tup = \{ 7, 8 \}/)
+    expect(timeline, run.text).to.match(/opt = 11\b/)
+    expect(timeline, run.text).to.match(/ptr = 9\b/)
   })
 
   it('keeps aligned_alloc on its own lines when a header row covers the address', async function () {

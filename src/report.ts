@@ -13,10 +13,13 @@ import type {
 import {
   containerOf,
   findSubprogram,
+  libcxxValueKind,
   sourceFileMatches,
   typeByteSize,
   unescapeWasmName,
+  uniquePtrSlot,
   type DwarfInfo,
+  type DwarfStructType,
   type DwarfSubprogram,
   type DwarfType,
   type DwarfVar,
@@ -112,6 +115,8 @@ export interface ReportInput {
   traceChanged?: boolean
   /** When set, a trace line whose file matches none of these is left out. */
   traceFiles?: string[]
+  /** Last N trace entries up to the failure frame, or the last frame of a clean run. */
+  traceWindow?: number
 }
 
 export function classifyOutcome(input: ReportInput): ReplayOutcome {
@@ -481,6 +486,91 @@ export function renderContainer(
   return formatNode({ kind: 'array', items })
 }
 
+function memberSlice(info: DwarfInfo, typeRef: number, bytes: Uint8Array, offset: number): Uint8Array {
+  const size = typeByteSize(info, typeRef)
+  return bytes.subarray(offset, offset + Math.max(size, 0))
+}
+
+function collectTupleValues(
+  info: DwarfInfo,
+  type: DwarfStructType,
+  bytes: Uint8Array,
+  depth: number,
+  expand: ExpandView | undefined,
+  out: string[]
+) {
+  for (const member of type.members) {
+    const child = unwrapType(info, member.type)
+    if (member.name === '__value_') {
+      const slice = memberSlice(info, member.type, bytes, member.offset)
+      const next = Math.max(depth - 1, 0)
+      out.push(formatNode(renderNode(info, member.type, slice, undefined, next, undefined, undefined, childExpand(expand, next))))
+      continue
+    }
+    if (child?.kind === 'struct') {
+      collectTupleValues(info, child, bytes.subarray(member.offset), depth, expand, out)
+    }
+  }
+}
+
+function findNamedMember(
+  info: DwarfInfo,
+  type: DwarfStructType,
+  name: string,
+  base: number,
+  seen: Set<number>
+): { type: number; offset: number } | undefined {
+  for (const member of type.members) {
+    if (member.name === name) return { type: member.type, offset: base + member.offset }
+  }
+  for (const member of type.members) {
+    const child = unwrapType(info, member.type)
+    if (child?.kind !== 'struct' || seen.has(member.type)) continue
+    seen.add(member.type)
+    const found = findNamedMember(info, child, name, base + member.offset, seen)
+    if (found) return found
+  }
+  return undefined
+}
+
+function libcxxValue(
+  info: DwarfInfo,
+  typeRef: number,
+  type: DwarfStructType,
+  bytes: Uint8Array,
+  depth: number,
+  expand: ExpandView | undefined
+): string | undefined {
+  const kind = libcxxValueKind(type.name)
+  if (kind === 'tuple') {
+    const values: string[] = []
+    collectTupleValues(info, type, bytes, depth, expand, values)
+    if (values.length === 0) return undefined
+    return `{ ${values.join(', ')} }`
+  }
+  if (kind === 'optional') {
+    const engaged = findNamedMember(info, type, '__engaged_', 0, new Set())
+    if (!engaged) return undefined
+    if ((bytes[engaged.offset] ?? 0) === 0) return 'nullopt'
+    const value = findNamedMember(info, type, '__val_', 0, new Set())
+    if (!value) return undefined
+    const slice = memberSlice(info, value.type, bytes, value.offset)
+    const next = Math.max(depth - 1, 0)
+    return formatNode(renderNode(info, value.type, slice, undefined, next, undefined, undefined, childExpand(expand, next)))
+  }
+  if (kind === 'unique-ptr') {
+    const slot = uniquePtrSlot(info, typeRef)
+    if (!slot || bytes.length < slot.offset + 4) return undefined
+    const addr = readU32Bytes(bytes.subarray(slot.offset, slot.offset + 4))
+    if (addr <= 0) return '0x0'
+    const followed = expand?.followed.get(addr)
+    if (!followed || followed.length === 0) return `0x${addr.toString(16)}`
+    // The pointee is the value. A pointer inside it stays an address.
+    return formatNode(renderNode(info, slot.pointee, followed, undefined, Math.max(depth - 1, 1)))
+  }
+  return undefined
+}
+
 function renderNode(
   info: DwarfInfo,
   typeRef: number,
@@ -531,6 +621,8 @@ function renderNode(
     return renderNode(info, type.type, follow, undefined, depth - 1)
   }
   if (type.kind === 'struct') {
+    const special = libcxxValue(info, typeRef, type, bytes, depth, expand)
+    if (special !== undefined) return { kind: 'scalar', text: special }
     if (depth < 0 || (!expand && depth <= 0)) return { kind: 'scalar', text: '{...}' }
     const fields = type.members.map((member) => {
       const size = typeByteSize(info, member.type)
@@ -704,7 +796,7 @@ export function variablePrints(
   firstTrace = false
 ): VariablePrint[] {
   const sub = dwarf ? findSubprogram(dwarf, entry.functionName) : undefined
-  if (sub && sub.vars.length > 0) return [...namedVariables(dwarf!, entry, firstTrace), ...unclaimedFormals(entry, sub)]
+  if (sub) return [...namedVariables(dwarf!, entry, firstTrace), ...unclaimedFormals(entry, sub)]
   return fallbackVariables(entry)
 }
 
@@ -907,16 +999,24 @@ export function formatGlobalValue(global: TraceGlobalPrint): string {
   return `${index}i64 ${signed64(global.bits)}`
 }
 
-function printedTrace(
-  entries: TraceReportEntry[],
-  frames: ResolvedTraceFrames | undefined,
-  files?: string[]
-): TraceReportEntry[] {
-  return entries.filter((entry) => {
-    if (!isSelectedFrame(frames, entry.frameIndex)) return false
-    if (!files || files.length === 0) return true
-    return files.some((file) => sourceFileMatches(entry.file, file))
+function windowAnchor(input: ReportInput): number {
+  const outcome = classifyOutcome(input)
+  if (outcome === 'clean') return Math.max(0, input.frames.length - 1)
+  return Math.max(0, input.state.index - 1)
+}
+
+function printedTrace(input: ReportInput): TraceReportEntry[] {
+  const entries = (input.trace ?? []).filter((entry) => {
+    if (!isSelectedFrame(input.traceFrames, entry.frameIndex)) return false
+    if (!input.traceFiles || input.traceFiles.length === 0) return true
+    return input.traceFiles.some((file) => sourceFileMatches(entry.file, file))
   })
+  const limit = input.traceWindow
+  if (limit === undefined) return entries
+  const anchor = windowAnchor(input)
+  const upTo = entries.filter((entry) => entry.frameIndex <= anchor)
+  if (upTo.length <= limit) return upTo
+  return upTo.slice(upTo.length - limit)
 }
 
 interface RenderedTrace {
@@ -926,7 +1026,7 @@ interface RenderedTrace {
 }
 
 function renderTrace(input: ReportInput): RenderedTrace {
-  const printed = printedTrace(input.trace ?? [], input.traceFrames, input.traceFiles)
+  const printed = printedTrace(input)
   const sources = new SourceIndex()
   const width = sourceWidth(printed.flatMap((entry) => {
     return sources.lookup(entry.file, entry.line) ? [entry.line] : []
@@ -994,7 +1094,11 @@ function renderTrace(input: ReportInput): RenderedTrace {
     if (entry.frameIndex < 0) emit(entry, '')
   }
   flush()
+  const windowed = input.traceWindow !== undefined
+  const keptFrames = new Set(printed.map((entry) => entry.frameIndex))
+  if (windowed) keptFrames.add(windowAnchor(input))
   input.frames.forEach((frame, index) => {
+    if (windowed && !keptFrames.has(index)) return
     run.absolute = undefined
     lines.push(frameLine(index, frame))
     for (const entry of printed) {
@@ -1011,14 +1115,16 @@ function renderTrace(input: ReportInput): RenderedTrace {
 
 function traceSection(input: ReportInput): string[] {
   const entries = input.trace ?? []
-  const printed = printedTrace(entries, input.traceFrames, input.traceFiles).length
+  const printed = printedTrace(input).length
   const omitted = entries.length - printed
   const explicit = input.traceFrames && input.traceFrames !== 'default'
   const fileFilter = (input.traceFiles?.length ?? 0) > 0
-  if (!explicit && !fileFilter) {
+  const windowed = input.traceWindow !== undefined
+  if (!explicit && !fileFilter && !windowed) {
     return ['trace:', `printed: ${printed} block entries, omitted startup: ${omitted}`]
   }
-  const name = input.traceSelectionLabel ? ` (${input.traceSelectionLabel})` : ''
+  const parts = [input.traceSelectionLabel, windowed ? 'window' : undefined].filter((part) => part)
+  const name = parts.length > 0 ? ` (${parts.join(', ')})` : ''
   return ['trace:', `printed: ${printed} block entries${name}, omitted: ${omitted}`]
 }
 
@@ -1084,7 +1190,7 @@ export function formatReportJson(input: ReportInput): string {
         : null),
     timeline: rendered.timeline,
     messages: reportMessages(input),
-    trace: input.trace ? printedTrace(input.trace, input.traceFrames, input.traceFiles).map((entry) => ({
+    trace: input.trace ? printedTrace(input).map((entry) => ({
       frameIndex: entry.frameIndex,
       locId: entry.locId,
       functionName: entry.functionName,

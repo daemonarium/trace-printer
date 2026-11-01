@@ -524,6 +524,172 @@ describe('formatReport', () => {
     expect(text).to.not.include('local 2')
   })
 
+  it('hides the frame pointer when the only formal is unnamed', () => {
+    const pointer = 1
+    const freed = {
+      name: 'free',
+      vars: [],
+      formals: [{ type: pointer }],
+    }
+    const dwarf = {
+      types: new Map([[pointer, { kind: 'pointer', type: 0, byteSize: 4 }]]),
+      subs: new Map([['free', freed]]),
+    }
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      trace: [{
+        frameIndex: 0,
+        locId: 1,
+        functionName: 'free',
+        blockName: '',
+        instructionOffset: 1,
+        file: '',
+        line: 0,
+        column: 0,
+        manaUsed: 0,
+        locals: [
+          { localIndex: 0, wasmType: 0, bits: 197856n },
+          { localIndex: 1, wasmType: 0, bits: 197664n },
+        ],
+      }],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('local 0 = i32 197856')
+    expect(text).to.not.include('local 1')
+  })
+
+  it('prints a tuple, an optional, and the pointee of a unique_ptr', () => {
+    const intType = 1
+    const boolType = 2
+    const charType = 3
+    const unionType = 4
+    const optionalType = 5
+    const leafType = 6
+    const tupleType = 7
+    const pairType = 8
+    const pointerType = 9
+    const uniqueType = 10
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const object = (parts: Uint8Array[]) => {
+      const size = parts.reduce((sum, part) => sum + part.length, 0)
+      const bytes = new Uint8Array(size)
+      let offset = 0
+      for (const part of parts) {
+        bytes.set(part, offset)
+        offset += part.length
+      }
+      return bytes
+    }
+    const hold = {
+      name: 'hold',
+      vars: [
+        { name: 'tup', type: tupleType, loc: { kind: 'fbreg' as const, offset: 0 } },
+        { name: 'opt', type: optionalType, loc: { kind: 'fbreg' as const, offset: 8 } },
+        { name: 'empty', type: optionalType, loc: { kind: 'fbreg' as const, offset: 16 } },
+        { name: 'ptr', type: uniqueType, loc: { kind: 'fbreg' as const, offset: 24 } },
+      ],
+      formals: [],
+    }
+    const dwarf = {
+      types: new Map<number, object>([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+        [boolType, { kind: 'base', name: 'bool', encoding: 2, byteSize: 1 }],
+        [charType, { kind: 'base', name: 'char', encoding: 6, byteSize: 1 }],
+        [unionType, {
+          kind: 'struct',
+          name: '',
+          byteSize: 4,
+          members: [
+            { name: '__null_state_', type: charType, offset: 0 },
+            { name: '__val_', type: intType, offset: 0 },
+          ],
+        }],
+        [optionalType, {
+          kind: 'struct',
+          name: 'std::optional<int>',
+          byteSize: 8,
+          members: [
+            { name: '', type: unionType, offset: 0 },
+            { name: '__engaged_', type: boolType, offset: 4 },
+          ],
+        }],
+        [leafType, {
+          kind: 'struct',
+          name: '',
+          byteSize: 8,
+          members: [
+            { name: '__value_', type: intType, offset: 0 },
+            { name: '__value_', type: intType, offset: 4 },
+          ],
+        }],
+        [tupleType, {
+          kind: 'struct',
+          name: 'std::tuple<int, int>',
+          byteSize: 8,
+          members: [{ name: '__base_', type: leafType, offset: 0 }],
+        }],
+        [pointerType, { kind: 'pointer', type: intType, byteSize: 4 }],
+        [pairType, {
+          kind: 'struct',
+          name: 'std::__compressed_pair<int*, std::default_delete<int>>',
+          byteSize: 4,
+          members: [{ name: '__value_', type: pointerType, offset: 0 }],
+        }],
+        [uniqueType, {
+          kind: 'struct',
+          name: 'std::unique_ptr<int>',
+          byteSize: 4,
+          members: [{ name: '__ptr_', type: pairType, offset: 0 }],
+        }],
+      ]),
+      subs: new Map([['hold', hold]]),
+    }
+    const engaged = new Uint8Array(8)
+    engaged.set(i32(11), 0)
+    engaged[4] = 1
+    const vacant = new Uint8Array(8)
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      trace: [{
+        frameIndex: 0,
+        locId: 1,
+        functionName: 'hold',
+        blockName: '',
+        instructionOffset: 1,
+        file: '',
+        line: 0,
+        column: 0,
+        manaUsed: 0,
+        memory: [
+          { offset: 0, bytes: object([i32(7), i32(8)]) },
+          { offset: 8, bytes: engaged },
+          { offset: 16, bytes: vacant },
+          {
+            offset: 24,
+            bytes: i32(0x100),
+            followed: [{ addr: 0x100, bytes: i32(9) }],
+            expandDepth: 1,
+          },
+        ],
+      }],
+    })
+    const text = formatReport(report)
+    expect(text).to.include('tup = { 7, 8 }')
+    expect(text).to.include('opt = 11')
+    expect(text).to.include('empty = nullopt')
+    expect(text).to.include('ptr = 9')
+    expect(text).to.not.include('__value_')
+    expect(text).to.not.include('__ptr_')
+  })
+
   it('hides a variable until its declaration and keeps a later value', () => {
     const intType = 1
     const i32 = (value: number) => {
@@ -1380,8 +1546,62 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['rec.waosrec', '--trace-depth=4'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-frame=1'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-file=probe.cpp'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-window=4'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-window=0'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace', '--no-trace', '--trace-lines'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-frame='])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-request=nope'])).to.throw(CliUsageError)
+  })
+
+  it('accepts --no-trace after --trace and the reverse', () => {
+    expect(parseArgs(['rec.waosrec', '--trace', '--no-trace']).trace).to.equal(false)
+    expect(parseArgs(['rec.waosrec', '--no-trace', '--trace']).trace).to.equal(true)
+    expect(parseArgs(['rec.waosrec', '--trace', '--trace-window=2']).traceWindow).to.equal(2)
+  })
+
+  it('keeps the last trace entries up to the anchor frame', () => {
+    const step = (locId: number, frameIndex: number) => ({
+      frameIndex,
+      locId,
+      functionName: 'hold',
+      blockName: '',
+      instructionOffset: locId,
+      file: '',
+      line: 0,
+      column: 0,
+      manaUsed: 0,
+    })
+    const clean = formatReport(input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [step(1, 0), step(2, 0), step(3, 0)],
+      traceWindow: 2,
+    }))
+    expect(clean).to.include('block=#2')
+    expect(clean).to.include('block=#3')
+    expect(clean).to.not.include('block=#1')
+    expect(clean).to.include('printed: 2 block entries (window), omitted: 1')
+    const json = JSON.parse(formatReportJson(input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [step(1, 0), step(2, 0), step(3, 0)],
+      traceWindow: 2,
+    }))) as { trace: unknown[] }
+    expect(json.trace).to.have.length(2)
+
+    const failed = formatReport(input({
+      frames: [
+        frame('process_error_event', 'stimulus'),
+        frame('process_data_event', 'stimulus'),
+      ],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      trace: [step(1, 0), step(2, 1)],
+      traceWindow: 5,
+    }))
+    expect(failed).to.include('process_error_event')
+    expect(failed).to.include('block=#1')
+    expect(failed).to.not.include('block=#2')
+    expect(failed).to.not.include('process_data_event')
   })
 
   it('rejects a missing path', () => {

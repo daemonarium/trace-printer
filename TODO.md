@@ -210,7 +210,9 @@ a release-built fixture falls back to function / block ids.
   A pointer to a 1-byte base type stays the address; a wider base type
   dereferences one level. A store located in another file is printed on
   the function's own line. An inlined header row does not replace the
-  compile unit's line
+  compile unit's line. `tuple` prints `{ 7, 8 }`, `optional` prints the
+  value or `nullopt`, and `unique_ptr` prints its pointee. A subprogram
+  with only unnamed formals does not print the frame-pointer local
 - [x] `containerOf` matches the outer template. `vector<string>` is a
   vector of 12-byte elements. A short string element prints from those
   bytes
@@ -232,8 +234,8 @@ A mature reader (D) stays open.
 - [x] `README.md` usage section with examples for both layers
 - [x] Exit codes: 0 on clean replay, non-zero on replay error
 - [x] `--trace` flag to turn on Layer B
-- [ ] `--no-trace` flag to turn Layer B off
-- [ ] `--trace-window N` flag for failure-windowed trace
+- [x] `--no-trace` flag to turn Layer B off
+- [x] `--trace-window N` flag for failure-windowed trace
 - [x] Tests under `trace-printer/ts-test/` covering baseline + Phase 1
 
 **Done when:** the CLI is usable from the repo root with documented flags and

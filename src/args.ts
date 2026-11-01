@@ -31,6 +31,8 @@ export interface CliArgs {
   traceDepth: number
   traceSelection: TraceSelection
   traceFiles: string[]
+  /** Last N trace entries up to the failure, or the end of a clean run. */
+  traceWindow?: number
 }
 
 export class CliUsageError extends Error {
@@ -43,13 +45,14 @@ export class CliUsageError extends Error {
 export function usage(): string {
   return [
     'Usage: trace-printer <recording.waosrec | session-dir> [--registry <rpc_description.bin>] [--format text|json] [--trace]',
-    '         [--trace-lines] [--trace-locals] [--trace-globals] [--trace-stores] [--trace-changed]',
-    '         [--trace-expand=file:line:name[:depth]] [--trace-depth=N]',
+    '         [--no-trace] [--trace-lines] [--trace-locals] [--trace-globals] [--trace-stores] [--trace-changed]',
+    '         [--trace-expand=file:line:name[:depth]] [--trace-depth=N] [--trace-window=N]',
     '         [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
     '         [--trace-file=name]',
     '',
     'Replays a recording and prints the event timeline.',
     '--trace instruments the module and prints the function/block trace.',
+    '--no-trace leaves the module uninstrumented. The later of --trace and --no-trace wins.',
     '--trace-lines also traces each is_stmt source line inside a block. It requires --trace.',
     '--trace-locals records raw wasm local bits and prints local N = type value. It requires --trace.',
     '--trace-globals records raw wasm global bits and prints global N = type value. It requires --trace.',
@@ -65,6 +68,7 @@ export function usage(): string {
     '4: runs through the last frame, :2 runs from the first frame through 2.',
     '--trace-request selects the process_data_event that ran that RPC request id.',
     '--trace-file keeps trace lines from that source file. The name is a full path or a file name, and it can be repeated. Events stay. It requires --trace.',
+    '--trace-window=N keeps the last N trace entries up to the failure frame, or through the last frame when the run is clean. It requires --trace.',
     'Selectors replace the default and union with each other. They require --trace.',
     'Exit 0: replay finished cleanly.',
     'Exit 2: replay raised ReplayError (mismatch or trap).',
@@ -94,6 +98,7 @@ export function parseArgs(argv: string[]): CliArgs {
   const traceExpands: { file: string; line: number; name: string; depth?: number }[] = []
   const traceFiles: string[] = []
   const traceSelection = emptyTraceSelection()
+  let traceWindow: number | undefined
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
@@ -102,6 +107,10 @@ export function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === '--trace') {
       trace = true
+      continue
+    }
+    if (arg === '--no-trace') {
+      trace = false
       continue
     }
     if (arg === '--trace-lines') {
@@ -158,6 +167,12 @@ export function parseArgs(argv: string[]): CliArgs {
       i = fileValue.next
       continue
     }
+    const windowValue = optionValue(argv, i, arg, '--trace-window')
+    if (windowValue) {
+      traceWindow = parsePositive(windowValue.value, '--trace-window')
+      i = windowValue.next
+      continue
+    }
     if (arg === '--registry') {
       const value = argv[++i]
       if (!value) throw new CliUsageError('--registry needs a path')
@@ -194,8 +209,8 @@ export function parseArgs(argv: string[]): CliArgs {
     traceLines = true
     traceLocals = true
   }
-  if (!trace && (traceLines || traceLocals || traceGlobals || traceStores || traceChanged || resolvedExpands.length > 0 || traceDepth !== undefined || traceFiles.length > 0 || !isDefaultSelection(traceSelection))) {
-    throw new CliUsageError('--trace-lines, --trace-locals, --trace-globals, --trace-stores, --trace-changed, --trace-expand, --trace-depth, --trace-startup, --trace-frame, --trace-request, and --trace-file require --trace')
+  if (!trace && (traceLines || traceLocals || traceGlobals || traceStores || traceChanged || resolvedExpands.length > 0 || traceDepth !== undefined || traceFiles.length > 0 || traceWindow !== undefined || !isDefaultSelection(traceSelection))) {
+    throw new CliUsageError('--trace-lines, --trace-locals, --trace-globals, --trace-stores, --trace-changed, --trace-expand, --trace-depth, --trace-startup, --trace-frame, --trace-request, --trace-file, and --trace-window require --trace')
   }
   return {
     path,
@@ -211,12 +226,17 @@ export function parseArgs(argv: string[]): CliArgs {
     traceDepth: depthCap,
     traceSelection,
     traceFiles,
+    traceWindow,
   }
 }
 
-function parseDepth(value: string): number {
-  if (!/^[1-9]\d*$/.test(value)) throw new CliUsageError('--trace-depth needs a positive integer')
+function parsePositive(value: string, name: string): number {
+  if (!/^[1-9]\d*$/.test(value)) throw new CliUsageError(`${name} needs a positive integer`)
   return Number(value)
+}
+
+function parseDepth(value: string): number {
+  return parsePositive(value, '--trace-depth')
 }
 
 function parseExpand(value: string): { file: string; line: number; name: string; depth?: number } {

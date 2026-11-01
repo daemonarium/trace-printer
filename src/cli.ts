@@ -524,6 +524,7 @@ export async function main(argv: string[]): Promise<number> {
       : undefined,
     traceChanged: args.traceChanged,
     traceFiles: args.traceFiles,
+    traceWindow: args.traceWindow,
   }
   const text = args.format === 'json' ? formatReportJson(input) : formatReport(input)
   process.stdout.write(text)
