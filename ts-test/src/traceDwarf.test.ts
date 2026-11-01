@@ -5,10 +5,20 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { frameBaseFromLogs, readPlanBytes, readTraceLocMap, readTraceLocalMap } from '@daemonarium/replay'
+import {
+  containerActivationKey,
+  containerPostRead,
+  expandWalk,
+  frameBaseFromLogs,
+  readPlanBytes,
+  readTraceLocMap,
+  readTraceLocalMap,
+  storePlanExtra,
+  type ExpandField,
+} from '@daemonarium/replay'
 import type { TraceLocalEvent, TraceLogEntry, TraceMemoryEvent, TraceStoreEvent } from '@daemonarium/replay'
 import { attachTraceValues } from '../../src/cli.js'
-import { memoryPlanFor, readDwarf } from '../../src/dwarfReader.js'
+import { applyExpands, memoryPlanFor, readDwarf, type TraceExpandRequest } from '../../src/dwarfReader.js'
 import { instrumentTrace, wasmDeterminismBin } from '../../src/instrument.js'
 import { formatReport } from '../../src/report.js'
 
@@ -19,6 +29,12 @@ const CLANG = join(TOOL, 'clang')
 const WASM_LD = join(TOOL, 'wasm-ld')
 const CALC = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/calc.c')
 const STRUCT = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/struct.c')
+const CONTAINERS = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/containers.cpp')
+const ASSOC = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/assoc.cpp')
+const EXPAND = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures/expand.c')
+const SYSROOT = join(STACK_ROOT, 'daemonarium/reflection-toolchain/sysroot/emscripten/cache/sysroot')
+const LIBCXX = join(SYSROOT, 'lib/wasm32-emscripten/libc++-debug-noexcept.a')
+const LIBCXXABI = join(SYSROOT, 'lib/wasm32-emscripten/libc++abi-debug-noexcept.a')
 
 async function compileCalc(): Promise<Uint8Array> {
   const dir = await mkdtemp(join(tmpdir(), 'calc-dwarf-'))
@@ -78,13 +94,15 @@ function namedTimeline(
   original: Uint8Array,
   traced: Uint8Array,
   call: (exports: WebAssembly.Exports) => number,
-  changed = false
+  changed = false,
+  expands: TraceExpandRequest[] = []
 ): { result: number, text: string } {
   const dwarf = readDwarf(original)
   const locMap = readTraceLocMap(traced)
   expect(dwarf, 'module has no DWARF').to.be.ok
   expect(locMap, 'module has no loc map').to.be.ok
   const plan = memoryPlanFor(dwarf!, locMap!.entries)
+  if (expands.length > 0) applyExpands(dwarf!, plan, locMap!.entries, expands)
   const slots = readTraceLocalMap(traced)
   const traceLog: TraceLogEntry[] = []
   const localLog: TraceLocalEvent[] = []
@@ -93,6 +111,7 @@ function namedTimeline(
   let seq = 0
   const mask = (1n << 64n) - 1n
   let instance: WebAssembly.Instance | undefined
+  const openContainers = new Map<string, { locId: number; seq: number; base: number }>()
   const tracedModule = new WebAssembly.Instance(new WebAssembly.Module(traced), {
     waos: {
       waos_use_mana() {},
@@ -105,6 +124,27 @@ function namedTimeline(
         if (!site || !(memory instanceof WebAssembly.Memory)) return
         const base = frameBaseFromLogs(site, traceSeq, 0, localLog, [])
         if (base === undefined) return
+        const key = containerActivationKey(0, site, base)
+        const previous = openContainers.get(key)
+        openContainers.set(key, { locId, seq: traceSeq, base })
+        if (previous) {
+          for (const read of containerPostRead(memory, site, base)) {
+            memoryLog.push({
+              seq: previous.seq,
+              frameIndex: 0,
+              locId: previous.locId,
+              offset: read.offset,
+              bytes: read.bytes,
+              follow: read.follow,
+              image: read.image,
+              truncated: read.truncated,
+              followed: read.followed,
+              cycles: read.cycles,
+              expandDepth: read.expandDepth,
+              post: true,
+            })
+          }
+        }
         for (const read of readPlanBytes(memory, base, site.vars)) {
           memoryLog.push({
             seq: traceSeq,
@@ -113,6 +153,11 @@ function namedTimeline(
             offset: read.offset,
             bytes: read.bytes,
             follow: read.follow,
+            image: read.image,
+            truncated: read.truncated,
+            followed: read.followed,
+            cycles: read.cycles,
+            expandDepth: read.expandDepth,
           })
         }
       },
@@ -125,25 +170,21 @@ function namedTimeline(
         const storeSeq = seq
         seq += 1
         const packed = bits & mask
-        let follow: Uint8Array | undefined
         const site = plan.get(locId)
         const memory = instance?.exports.memory
-        if (site && memory instanceof WebAssembly.Memory && size >= 4) {
+        let follow: Uint8Array | undefined
+        let image: Uint8Array | undefined
+        let truncated: boolean | undefined
+        if (site && memory instanceof WebAssembly.Memory) {
           const base = frameBaseFromLogs(site, storeSeq, 0, localLog, [])
           if (base !== undefined) {
-            const view = new Uint8Array(memory.buffer)
-            for (const variable of site.vars) {
-              if (!variable.followBytes) continue
-              const start = base + variable.offset
-              if (addr < start || addr >= start + variable.byteSize) continue
-              const pointee = Number(packed & 0xffffffffn)
-              if (pointee > 0 && pointee + variable.followBytes <= view.length) {
-                follow = view.slice(pointee, pointee + variable.followBytes)
-              }
-            }
+            const extra = storePlanExtra(memory, base, site.vars, addr, packed, size)
+            follow = extra.follow
+            image = extra.image
+            truncated = extra.truncated
           }
         }
-        storeLog.push({ seq: storeSeq, frameIndex: 0, locId, addr, size, bits: packed, follow })
+        storeLog.push({ seq: storeSeq, frameIndex: 0, locId, addr, size, bits: packed, follow, image, truncated })
       },
     },
   })
@@ -333,4 +374,154 @@ describe('dwarf source lines', function () {
     expect(row('int read(struct Point* p)'), run.text).to.match(/p = \{ x: 5, y: 7 \}/)
     expect(row('return p->x;'), run.text).to.not.match(/\{ x:/)
   })
+
+  it('prints a short string, a long string, and a vector on the writing line', async function () {
+    this.timeout(60_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(wasmDeterminismBin())) {
+      this.skip()
+      return
+    }
+    const original = await compileContainers()
+    const traced = instrumentTrace(original, true, true, true, true)
+    const run = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), true)
+    expect(run.result, run.text).to.equal(2 + 14 + 3)
+    const timeline = run.text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    const lines = timeline.split('\n')
+    const row = (snippet: string) => lines.find((line) => line.includes(snippet))
+    // The string call sites are covered by inlined libc++ locations, so their
+    // values sit on the play trace that follows the write. The vector call keeps
+    // this file's line, and the value is on that line.
+    expect(timeline, run.text).to.match(/s = "hi"\s*$/m)
+    expect(timeline, run.text).to.match(/longText = "hello-world-!!"\s*$/m)
+    expect(row('fill(v);'), run.text).to.match(/fill\(v\);\s+v = \[1, 2, 4\]\s*$/)
+  })
+
+  it('prints a map, a set, and an unordered_map', async function () {
+    this.timeout(90_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(wasmDeterminismBin())) {
+      this.skip()
+      return
+    }
+    const original = await compileAssoc()
+    const traced = instrumentTrace(original, true, true, true, true)
+    const run = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), true)
+    expect(run.result, run.text).to.equal(2 + 3 + 2)
+    const timeline = run.text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+    expect(timeline, run.text).to.match(/m = \{1: 2, 3: 4\}/)
+    expect(timeline, run.text).to.match(/s = \[1, 2, 4\]/)
+    expect(timeline, run.text).to.match(/u = \{[^}\n]*1: 2/)
+    expect(timeline, run.text).to.match(/u = \{[^}\n]*3: 4/)
+  })
+
+  it('follows one variable on one line and stops on a repeated pointer', async function () {
+    this.timeout(60_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(wasmDeterminismBin())) {
+      this.skip()
+      return
+    }
+    const source = await readFile(EXPAND, 'utf8')
+    const line = source.split('\n').findIndex((text) => text.includes('return head.value')) + 1
+    const original = await compileExports(EXPAND, ['play'])
+    const traced = instrumentTrace(original, true, true)
+    const plain = namedTimeline(original, traced, (exports) => (exports.play as () => number)())
+    expect(plain.result, plain.text).to.equal(3)
+    const plainRow = timelineRow(plain.text, 'return head.value')
+    expect(plainRow, plain.text).to.match(/head = \{ value: 1, next: 0x[0-9a-f]+ \}/)
+    expect(plainRow, plain.text).to.not.match(/cycle/)
+    const deep = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), false, [
+      { file: 'expand.c', line, name: 'head', depth: 4 },
+    ])
+    const deepRow = timelineRow(deep.text, 'return head.value')
+    expect(deepRow, deep.text).to.match(/head = \{ value: 1, next: \{ value: 2, next: 0x[0-9a-f]+ cycle \} \}/)
+    const shallow = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), false, [
+      { file: 'expand.c', line, name: 'head', depth: 1 },
+    ])
+    const shallowRow = timelineRow(shallow.text, 'return head.value')
+    expect(shallowRow, shallow.text).to.match(/head = \{ value: 1, next: \{ value: 2, next: 0x[0-9a-f]+ \} \}/)
+    expect(shallowRow, shallow.text).to.not.match(/cycle/)
+  })
 })
+
+function timelineRow(text: string, snippet: string): string | undefined {
+  const timeline = text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
+  return timeline.split('\n').find((line) => line.includes(snippet))
+}
+
+function writeU32(bytes: Uint8Array, offset: number, value: number): void {
+  new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(offset, value, true)
+}
+
+describe('expandWalk', () => {
+  it('records a repeated address as a cycle and honors depth', () => {
+    const memory = new Uint8Array(32)
+    writeU32(memory, 8, 1)
+    writeU32(memory, 12, 16)
+    writeU32(memory, 16, 2)
+    writeU32(memory, 20, 8)
+    const schema: ExpandField = {
+      offset: 0,
+      size: 8,
+      kind: 'struct',
+      fields: [
+        { offset: 0, size: 4, kind: 'scalar' },
+        {
+          offset: 4,
+          size: 4,
+          kind: 'pointer',
+          fields: [{
+            offset: 0,
+            size: 8,
+            kind: 'struct',
+            fields: [
+              { offset: 0, size: 4, kind: 'scalar' },
+              {
+                offset: 4,
+                size: 4,
+                kind: 'pointer',
+                fields: [{ offset: 0, size: 8, kind: 'struct' }],
+              },
+            ],
+          }],
+        },
+      ],
+    }
+    const deep = expandWalk(memory, 8, memory.subarray(8, 16), schema, 4)
+    expect(deep.followed.map((item) => item.addr)).to.deep.equal([16])
+    expect(deep.cycles).to.deep.equal([8])
+    const shallow = expandWalk(memory, 8, memory.subarray(8, 16), schema, 1)
+    expect(shallow.followed.map((item) => item.addr)).to.deep.equal([16])
+    expect(shallow.cycles).to.deep.equal([])
+  })
+})
+
+async function compileAssoc(): Promise<Uint8Array> {
+  return compileContainersFrom(ASSOC)
+}
+
+async function compileContainers(): Promise<Uint8Array> {
+  return compileContainersFrom(CONTAINERS)
+}
+
+async function compileContainersFrom(source: string): Promise<Uint8Array> {
+  const dir = await mkdtemp(join(tmpdir(), 'cxx-containers-'))
+  try {
+    const object = join(dir, 'unit.o')
+    const wasm = join(dir, 'unit.wasm')
+    const compiled = spawnSync(CLANG, [
+      '--target=wasm32', '-g', '-O0', '-std=c++20', '-fno-exceptions', '-fno-rtti',
+      '-nostdlib', '-nostdinc++',
+      '-isystem', join(SYSROOT, 'include/c++/v1'),
+      '-isystem', join(SYSROOT, 'include'),
+      '-c', '-o', object, source,
+    ])
+    expect(compiled.status, compiled.stderr?.toString()).to.equal(0)
+    const linked = spawnSync(WASM_LD, [
+      '--no-entry', '--allow-undefined', '--export=play', '--export=memory',
+      '-o', wasm, object, LIBCXX, LIBCXXABI,
+    ])
+    expect(linked.status, linked.stderr?.toString()).to.equal(0)
+    return new Uint8Array(await readFile(wasm))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}

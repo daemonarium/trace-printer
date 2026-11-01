@@ -10,7 +10,7 @@ import type {
   RecordingDump,
   ReplayState,
 } from '@daemonarium/replay'
-import { typeByteSize, type DwarfInfo, type DwarfType, type DwarfVar } from './dwarfReader.js'
+import { containerOf, typeByteSize, type DwarfInfo, type DwarfType, type DwarfVar } from './dwarfReader.js'
 import { SourceIndex, sourceCodeLine, sourceWidth } from './sourceLines.js'
 import { isSelectedFrame, type ResolvedTraceFrames } from './traceSelection.js'
 
@@ -56,6 +56,13 @@ export interface TraceMemoryPrint {
   offset: number
   bytes: Uint8Array
   follow?: Uint8Array
+  image?: Uint8Array
+  truncated?: boolean
+  /** State after this line, sampled at the next trace of the same activation. */
+  post?: boolean
+  followed?: { addr: number; bytes: Uint8Array }[]
+  cycles?: number[]
+  expandDepth?: number
 }
 
 /** One store attributed to the trace line that executed it. */
@@ -345,13 +352,111 @@ function formatNode(node: ValueNode): string {
   return `[${node.items.map(formatNode).join(', ')}]`
 }
 
+function quoteString(bytes: Uint8Array): string {
+  let text = '"'
+  for (const byte of bytes) {
+    if (byte === 0x5c) text += '\\\\'
+    else if (byte === 0x22) text += '\\"'
+    else if (byte === 0x0a) text += '\\n'
+    else if (byte >= 0x20 && byte < 0x7f) text += String.fromCharCode(byte)
+    else text += `\\x${byte.toString(16).padStart(2, '0')}`
+  }
+  return `${text}"`
+}
+
+interface ExpandView {
+  followed: Map<number, Uint8Array>
+  cycles: Set<number>
+  seen: Set<number>
+  depth: number
+}
+
+function expandViewOf(read: TraceMemoryPrint): ExpandView | undefined {
+  if (!read.followed && !read.cycles) return undefined
+  return {
+    followed: new Map((read.followed ?? []).map((item) => [item.addr, item.bytes])),
+    cycles: new Set(read.cycles ?? []),
+    seen: new Set(),
+    depth: read.expandDepth ?? 0,
+  }
+}
+
+function childExpand(expand: ExpandView | undefined, depth: number): ExpandView | undefined {
+  if (!expand) return undefined
+  return { followed: expand.followed, cycles: expand.cycles, seen: expand.seen, depth }
+}
+
+/** libc++ container text. Undefined when the type is not one of those. */
+export function renderContainer(
+  info: DwarfInfo,
+  typeRef: number,
+  image: Uint8Array | undefined,
+  truncated?: boolean,
+  expand?: ExpandView
+): string | undefined {
+  const container = containerOf(info, typeRef)
+  if (!container || !image) return undefined
+  if (container.layout === 'libcxx-string') {
+    return `${quoteString(image)}${truncated ? '...' : ''}`
+  }
+  const element = unwrapType(info, typeRef)
+  const param = element?.kind === 'struct' ? element.params?.[0] : undefined
+  const elementSize = container.elementSize ?? 0
+  if (param === undefined || elementSize <= 0) return undefined
+  const depth = expand ? expand.depth : VALUE_DEPTH - 1
+  const count = Math.floor(image.length / elementSize)
+  const keyed = container.keySize !== undefined && container.valueOffset !== undefined
+  const valueRef = keyed && element?.kind === 'struct' ? element.params?.[1] : undefined
+  if (keyed && valueRef !== undefined) {
+    const parts: string[] = []
+    for (let index = 0; index < count; index++) {
+      const slice = image.subarray(index * elementSize, (index + 1) * elementSize)
+      const key = renderNode(
+        info,
+        param,
+        slice.subarray(0, container.keySize),
+        undefined,
+        depth,
+        undefined,
+        undefined,
+        expand
+      )
+      const value = renderNode(
+        info,
+        valueRef,
+        slice.subarray(container.valueOffset, container.valueOffset + (elementSize - container.valueOffset)),
+        undefined,
+        depth,
+        undefined,
+        undefined,
+        expand
+      )
+      parts.push(`${formatNode(key)}: ${formatNode(value)}`)
+    }
+    if (truncated) parts.push('...')
+    return `{${parts.join(', ')}}`
+  }
+  const items: ValueNode[] = []
+  for (let index = 0; index < count; index++) {
+    const slice = image.subarray(index * elementSize, (index + 1) * elementSize)
+    items.push(renderNode(info, param, slice, undefined, depth, undefined, undefined, expand))
+  }
+  if (truncated) items.push({ kind: 'scalar', text: '...' })
+  return formatNode({ kind: 'array', items })
+}
+
 function renderNode(
   info: DwarfInfo,
   typeRef: number,
   bytes: Uint8Array,
   follow: Uint8Array | undefined,
-  depth: number
+  depth: number,
+  image?: Uint8Array,
+  truncated?: boolean,
+  expand?: ExpandView
 ): ValueNode {
+  const containerText = renderContainer(info, typeRef, image, truncated, expand)
+  if (containerText !== undefined) return { kind: 'scalar', text: containerText }
   const type = unwrapType(info, typeRef)
   if (!type) return { kind: 'scalar', text: readSignedBytes(bytes, bytes.length).toString() }
   if (type.kind === 'base') {
@@ -365,15 +470,42 @@ function renderNode(
   }
   if (type.kind === 'pointer') {
     const addr = bytes.length >= 4 ? readU32Bytes(bytes) : 0
+    if (expand) {
+      if (addr <= 0) return { kind: 'scalar', text: '0x0' }
+      if (expand.cycles.has(addr) || expand.seen.has(addr)) {
+        return { kind: 'scalar', text: `0x${addr.toString(16)} cycle` }
+      }
+      const followed = expand.followed.get(addr)
+      if (followed && depth > 0) {
+        expand.seen.add(addr)
+        return renderNode(
+          info,
+          type.type,
+          followed,
+          undefined,
+          depth - 1,
+          undefined,
+          undefined,
+          childExpand(expand, depth - 1)
+        )
+      }
+      return { kind: 'scalar', text: `0x${addr.toString(16)}` }
+    }
     if (depth <= 0 || !follow || follow.length === 0) return { kind: 'scalar', text: `0x${addr.toString(16)}` }
     return renderNode(info, type.type, follow, undefined, depth - 1)
   }
   if (type.kind === 'struct') {
-    if (depth <= 0) return { kind: 'scalar', text: '{...}' }
+    if (depth < 0 || (!expand && depth <= 0)) return { kind: 'scalar', text: '{...}' }
     const fields = type.members.map((member) => {
       const size = typeByteSize(info, member.type)
       const slice = bytes.subarray(member.offset, member.offset + Math.max(size, 0))
-      return { name: member.name, node: renderNode(info, member.type, slice, undefined, depth - 1) }
+      const child = unwrapType(info, member.type)
+      const nested = child?.kind === 'struct' || child?.kind === 'array'
+      const nextDepth = expand && !nested ? depth : depth - 1
+      return {
+        name: member.name,
+        node: renderNode(info, member.type, slice, undefined, nextDepth, undefined, undefined, childExpand(expand, nextDepth)),
+      }
     })
     return { kind: 'struct', fields }
   }
@@ -384,7 +516,7 @@ function renderNode(
     const items: ValueNode[] = []
     for (let index = 0; index < shown; index++) {
       const slice = bytes.subarray(index * elementSize, (index + 1) * elementSize)
-      items.push(renderNode(info, type.element, slice, undefined, depth - 1))
+      items.push(renderNode(info, type.element, slice, undefined, depth - 1, undefined, undefined, childExpand(expand, depth - 1)))
     }
     if (type.count > shown) items.push({ kind: 'scalar', text: '...' })
     return { kind: 'array', items }
@@ -423,8 +555,16 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry): VariablePrint
   const sub = info.subs.get(entry.functionName)
   if (!sub || sub.vars.length === 0) return []
   const prints: VariablePrint[] = []
-  const push = (variable: DwarfVar, bytes: Uint8Array, follow?: Uint8Array) => {
-    const node = renderNode(info, variable.type, bytes, follow, VALUE_DEPTH)
+  const push = (
+    variable: DwarfVar,
+    bytes: Uint8Array,
+    follow?: Uint8Array,
+    image?: Uint8Array,
+    truncated?: boolean,
+    expand?: ExpandView
+  ) => {
+    const depth = expand ? expand.depth : VALUE_DEPTH
+    const node = renderNode(info, variable.type, bytes, follow, depth, image, truncated, expand)
     prints.push({
       name: variable.name,
       type: typeLabel(info, variable.type),
@@ -435,7 +575,10 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry): VariablePrint
   for (const variable of sub.vars) {
     if (variable.loc.kind === 'fbreg') {
       for (const read of entry.memory ?? []) {
-        if (read.offset === variable.loc.offset) push(variable, read.bytes, read.follow)
+        if (read.post) continue
+        if (read.offset === variable.loc.offset) {
+          push(variable, read.bytes, read.follow, read.image, read.truncated, expandViewOf(read))
+        }
       }
     } else if (variable.loc.kind === 'local') {
       const size = typeByteSize(info, variable.type) || 4
@@ -534,6 +677,47 @@ function activeCall(stack: CallStack, entry: TraceReportEntry): CallFrame {
   return top
 }
 
+function sameImage(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {
+  if (!left && !right) return true
+  if (!left || !right || left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    if (left[index] !== right[index]) return false
+  }
+  return true
+}
+
+/** End-of-line container image, when it differs from the snapshot at the start of the line. */
+function promoteContainerPosts(entry: TraceReportEntry, info: DwarfInfo | undefined): void {
+  if (!info) return
+  const sub = info.subs.get(entry.functionName)
+  if (!sub) return
+  const posts: TraceStorePrint[] = []
+  for (const variable of sub.vars) {
+    if (variable.loc.kind !== 'fbreg' || !containerOf(info, variable.type)) continue
+    const reads = (entry.memory ?? []).filter((read) => read.offset === variable.loc.offset)
+    const after = reads.filter((read) => read.post).at(-1)
+    if (!after) continue
+    const before = reads.filter((read) => !read.post).at(-1)
+    if (before && sameImage(before.image, after.image) && !!before.truncated === !!after.truncated) continue
+    const value = renderContainer(info, variable.type, after.image, after.truncated, expandViewOf(after))
+    if (value === undefined) continue
+    posts.push({ name: variable.name, fieldPath: [], value })
+  }
+  if (posts.length === 0) return
+  const names = new Set(posts.map((post) => post.name))
+  const kept = (entry.stores ?? []).filter((store) => !names.has(store.name))
+  entry.stores = [...kept, ...posts]
+}
+
+function isBlankContainer(variable: VariablePrint): boolean {
+  const type = variable.type
+  if (variable.value === '""' && (type.includes('basic_string<char,') || type.includes('basic_string<char>'))) return true
+  if (variable.value === '[]' && type.includes('vector<') && !type.includes('vector<bool')) return true
+  if (variable.value === '{}' && type.includes('map<')) return true
+  if (variable.value === '[]' && type.includes('set<')) return true
+  return false
+}
+
 function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack: CallStack): VariablePrint[] {
   const frame = activeCall(stack, entry)
   const writes = storePrints(entry)
@@ -542,6 +726,7 @@ function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack
   const shown = [...writes]
   for (const variable of vars) {
     if (frame.seen.has(variable.name)) continue
+    if (isBlankContainer(variable)) continue
     shown.push(variable)
     frame.seen.add(variable.name)
   }
@@ -636,6 +821,7 @@ function renderTrace(input: ReportInput): RenderedTrace {
   }
 
   const emit = (entry: TraceReportEntry, indent: string) => {
+    if (input.traceChanged) promoteContainerPosts(entry, input.dwarf)
     const vars = variablePrints(entry, input.dwarf)
     variables.set(entry, vars)
     const shown = input.traceChanged ? changedFromStores(entry, vars, calls) : vars

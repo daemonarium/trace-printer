@@ -929,6 +929,8 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['rec.waosrec', '--trace-globals'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-changed'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-stores'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-expand=a.c:1:p'])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace-depth=4'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace-frame=1'])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-frame='])).to.throw(CliUsageError)
     expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-request=nope'])).to.throw(CliUsageError)
@@ -936,6 +938,30 @@ describe('parseArgs', () => {
 
   it('rejects a missing path', () => {
     expect(() => parseArgs([])).to.throw(CliUsageError)
+  })
+
+  it('parses an expand and clamps it with --trace-depth', () => {
+    const args = parseArgs([
+      'rec.waosrec',
+      '--trace',
+      '--trace-depth=4',
+      '--trace-expand=scene.cpp:88:root',
+      '--trace-expand=scene.cpp:90:next:2',
+    ])
+    expect(args.traceLines).to.equal(true)
+    expect(args.traceLocals).to.equal(true)
+    expect(args.traceDepth).to.equal(4)
+    expect(args.traceExpands).to.deep.equal([
+      { file: 'scene.cpp', line: 88, name: 'root', depth: 4 },
+      { file: 'scene.cpp', line: 90, name: 'next', depth: 2 },
+    ])
+    expect(() => parseArgs([
+      'rec.waosrec',
+      '--trace',
+      '--trace-depth=4',
+      '--trace-expand=scene.cpp:88:root:6',
+    ])).to.throw(CliUsageError)
+    expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-depth=4'])).to.throw(CliUsageError)
   })
 
   it('rejects an unknown format', () => {

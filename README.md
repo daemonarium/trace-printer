@@ -106,6 +106,20 @@ from the low bytes of that store.
    7    return p->x;
 ```
 
+Emscripten libc++ `std::string` and `std::vector<int>` print as values, for example `v = [1, 2, 4]`.
+
+```text
+  75    fill(v);                       v = [1, 2, 4]
+```
+
+`std::map` and `std::unordered_map` print `{1: 2, 3: 4}`. `std::set` prints `[1, 2, 4]`.
+
+```text
+  fillMap(m);                        m = {1: 2, 3: 4}
+```
+
+`--trace-expand=expand.c:18:head` follows that variable's pointers on that line. `--trace-depth=4` is how far. A pointer already visited prints `0x103f0 cycle`.
+
 `--trace-globals` prints `global N = i32 value` the same way for wasm
 globals. A module with no DWARF keeps the raw `local N` / `global N` lines.
 
@@ -214,7 +228,9 @@ criterion is met.
 - [ ] **9. Phase 3 — Variable values** — walker B prints source names for
   scalars, one pointer deref, and struct/array fields. `--trace-changed`
   prints each store on the line that wrote it. libc++ `string` / `vector`
-  and a mature DWARF reader (D) are still open.
+  print as `s = "hi"` and `v = [1, 2, 4]`. `map`, `set`, and `unordered_map`
+  print their elements. `--trace-expand` follows one variable deeper on one
+  line. A mature DWARF reader (D) is still open.
   No C++ expression interpreter (`PRD.md` Phase 3)
 - [ ] **10. Polish** — usage, exit codes, `--trace`, and the tests are in
   place. `--no-trace` and `--trace-window N` are still open

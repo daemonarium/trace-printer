@@ -1,6 +1,12 @@
-import { customSection, type MemoryPlanSite, type MemoryPlanVar } from '@daemonarium/replay'
+import {
+  customSection,
+  type ExpandField,
+  type MemoryPlanSite,
+  type MemoryPlanVar,
+} from '@daemonarium/replay'
 
 const DW_TAG_ARRAY = 0x01
+const DW_TAG_CLASS = 0x02
 const DW_TAG_FORMAL = 0x05
 const DW_TAG_LEXICAL = 0x0b
 const DW_TAG_MEMBER = 0x0d
@@ -12,9 +18,11 @@ const DW_TAG_SUBRANGE = 0x21
 const DW_TAG_BASE = 0x24
 const DW_TAG_CONST = 0x26
 const DW_TAG_SUBPROGRAM = 0x2e
+const DW_TAG_TEMPLATE_TYPE = 0x2f
 const DW_TAG_VARIABLE = 0x34
 const DW_TAG_VOLATILE = 0x35
 const DW_TAG_RESTRICT = 0x37
+const DW_TAG_NAMESPACE = 0x39
 
 const DW_AT_NAME = 0x03
 const DW_AT_BYTE_SIZE = 0x0b
@@ -85,6 +93,8 @@ export interface DwarfStructType {
   name: string
   byteSize: number
   members: DwarfMember[]
+  /** DW_TAG_template_type_parameter children, in source order. */
+  params?: number[]
 }
 
 export interface DwarfArrayType {
@@ -154,11 +164,13 @@ function readUleb(bytes: Uint8Array, offset: number): { value: number; next: num
   let result = 0
   let shift = 0
   let next = offset
-  while (next < bytes.length && shift <= 28) {
+  // libc++ const values such as ULLONG_MAX are 10-byte ulebs. The numeric
+  // value past 2^53 is unused; the cursor still has to land on the next field.
+  while (next < bytes.length && shift <= 63) {
     const byte = bytes[next]!
     next += 1
-    result |= (byte & 0x7f) << shift
-    if ((byte & 0x80) === 0) return { value: result >>> 0, next }
+    result += (byte & 0x7f) * (2 ** shift)
+    if ((byte & 0x80) === 0) return { value: result, next }
     shift += 7
   }
   throw new Error('truncated DWARF uleb')
@@ -169,14 +181,15 @@ function readSleb(bytes: Uint8Array, offset: number): { value: number; next: num
   let shift = 0
   let next = offset
   let byte = 0
-  while (next < bytes.length && shift <= 28) {
+  while (next < bytes.length && shift <= 63) {
     byte = bytes[next]!
     next += 1
-    result |= (byte & 0x7f) << shift
+    result += (byte & 0x7f) * (2 ** shift)
     shift += 7
     if ((byte & 0x80) === 0) break
   }
-  if (shift < 32 && (byte & 0x40) !== 0) result |= (~0 << shift)
+  if ((byte & 0x80) !== 0) throw new Error('truncated DWARF sleb')
+  if (shift < 64 && (byte & 0x40) !== 0) result -= 2 ** shift
   return { value: result, next }
 }
 
@@ -449,21 +462,27 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
     })
     return
   }
-  if (die.tag === DW_TAG_STRUCTURE) {
+  if (die.tag === DW_TAG_STRUCTURE || die.tag === DW_TAG_CLASS) {
     const members: DwarfMember[] = []
+    const params: number[] = []
     for (const child of die.children) {
-      if (child.tag !== DW_TAG_MEMBER) continue
-      members.push({
-        name: attrStr(child, DW_AT_NAME),
-        type: attrRef(child, DW_AT_TYPE) ?? 0,
-        offset: memberOffset(child.attrs.get(DW_AT_DATA_MEMBER_LOCATION)),
-      })
+      if (child.tag === DW_TAG_MEMBER) {
+        members.push({
+          name: attrStr(child, DW_AT_NAME),
+          type: attrRef(child, DW_AT_TYPE) ?? 0,
+          offset: memberOffset(child.attrs.get(DW_AT_DATA_MEMBER_LOCATION)),
+        })
+      } else if (child.tag === DW_TAG_TEMPLATE_TYPE) {
+        const ref = attrRef(child, DW_AT_TYPE)
+        if (ref !== undefined) params.push(ref)
+      }
     }
     info.types.set(die.offset, {
       kind: 'struct',
       name: attrStr(die, DW_AT_NAME),
       byteSize: attrNum(die, DW_AT_BYTE_SIZE) ?? 0,
       members,
+      params,
     })
     return
   }
@@ -503,7 +522,7 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
     if (loc && name) sub.vars.push({ name, type: attrRef(die, DW_AT_TYPE) ?? 0, loc })
     return
   }
-  if (die.tag === DW_TAG_LEXICAL || die.tag === DW_TAG_COMPILE_UNIT) {
+  if (die.tag === DW_TAG_LEXICAL || die.tag === DW_TAG_COMPILE_UNIT || die.tag === DW_TAG_NAMESPACE) {
     for (const child of die.children) collect(child, info, addressSize, sub)
   }
 }
@@ -589,10 +608,237 @@ export function pointerFollowBytes(info: DwarfInfo, typeRef: number): number {
   return typeByteSize(info, type.type)
 }
 
+/** libc++ ABI 2 object the walker prints as text instead of raw fields. */
+export interface ContainerInfo {
+  layout: 'libcxx-string' | 'libcxx-vector' | 'libcxx-tree' | 'libcxx-hash'
+  /** Element width. Absent for strings. */
+  elementSize?: number
+  /** Map key width. The value starts at valueOffset. */
+  keySize?: number
+  valueOffset?: number
+}
+
+const CONTAINER_BYTES = 12
+const HASH_OBJECT_BYTES = 20
+
+export interface TraceExpandRequest {
+  file: string
+  line: number
+  name: string
+  depth: number
+}
+
+function isLibcxxString(name: string): boolean {
+  return name.includes('basic_string<char,') || name.includes('basic_string<char>')
+}
+
+function isLibcxxVector(name: string): boolean {
+  if (name.includes('vector<bool')) return false
+  return name.includes('vector<')
+}
+
+type AssocKind = 'hash-map' | 'hash-set' | 'tree-map' | 'tree-set'
+
+function assocKind(name: string): AssocKind | undefined {
+  const unordered = name.includes('unordered_')
+  if (unordered && name.includes('map<')) return 'hash-map'
+  if (unordered && name.includes('set<')) return 'hash-set'
+  if (name.includes('map<')) return 'tree-map'
+  if (name.includes('set<')) return 'tree-set'
+  return undefined
+}
+
+function naturalAlign(size: number): number {
+  if (size >= 8) return 8
+  if (size >= 4) return 4
+  if (size >= 2) return 2
+  return 1
+}
+
+function alignUp(value: number, align: number): number {
+  if (align <= 1) return value
+  return (value + align - 1) & ~(align - 1)
+}
+
+/**
+ * libc++ containers on wasm32 ABI 2. String, vector, map, and set are 12
+ * bytes. unordered_map and unordered_set are 20. A stateful comparator or
+ * hash that grows the object stays a plain struct.
+ */
+export function containerOf(info: DwarfInfo, typeRef: number): ContainerInfo | undefined {
+  const type = unwrap(info, typeRef)
+  if (!type || type.kind !== 'struct') return undefined
+  if (isLibcxxString(type.name)) {
+    if (type.byteSize !== CONTAINER_BYTES) return undefined
+    return { layout: 'libcxx-string' }
+  }
+  if (isLibcxxVector(type.name)) {
+    if (type.byteSize !== CONTAINER_BYTES) return undefined
+    const param = type.params?.[0]
+    const elementSize = param !== undefined ? typeByteSize(info, param) : 0
+    if (elementSize <= 0) return undefined
+    return { layout: 'libcxx-vector', elementSize }
+  }
+  const kind = assocKind(type.name)
+  if (!kind) return undefined
+  const hashed = kind === 'hash-map' || kind === 'hash-set'
+  if (type.byteSize !== (hashed ? HASH_OBJECT_BYTES : CONTAINER_BYTES)) return undefined
+  const keyed = kind === 'hash-map' || kind === 'tree-map'
+  if (!keyed) {
+    const elementSize = type.params?.[0] !== undefined ? typeByteSize(info, type.params[0]) : 0
+    if (elementSize <= 0) return undefined
+    return { layout: hashed ? 'libcxx-hash' : 'libcxx-tree', elementSize }
+  }
+  const keyRef = type.params?.[0]
+  const valueRef = type.params?.[1]
+  const keySize = keyRef !== undefined ? typeByteSize(info, keyRef) : 0
+  const valueSize = valueRef !== undefined ? typeByteSize(info, valueRef) : 0
+  if (keySize <= 0 || valueSize <= 0) return undefined
+  const valueOffset = alignUp(keySize, naturalAlign(valueSize))
+  const elementSize = alignUp(valueOffset + valueSize, Math.max(naturalAlign(keySize), naturalAlign(valueSize)))
+  return {
+    layout: hashed ? 'libcxx-hash' : 'libcxx-tree',
+    elementSize,
+    keySize,
+    valueOffset,
+  }
+}
+
+function schemaOf(
+  info: DwarfInfo,
+  typeRef: number,
+  depth: number,
+  stack: Set<number>
+): ExpandField | undefined {
+  const type = unwrap(info, typeRef)
+  if (!type) return undefined
+  if (type.kind === 'pointer') {
+    const pointeeSize = typeByteSize(info, type.type)
+    // A pointer starts a new by-value path. Depth bounds the chain.
+    const pointee = depth > 0 ? schemaOf(info, type.type, depth - 1, new Set()) : undefined
+    const child = pointee ?? (pointeeSize > 0 ? { offset: 0, size: pointeeSize, kind: 'scalar' as const } : undefined)
+    return {
+      offset: 0,
+      size: type.byteSize || 4,
+      kind: 'pointer',
+      fields: child ? [{ ...child, size: child.size || pointeeSize }] : undefined,
+    }
+  }
+  if (type.kind === 'array') {
+    const element = depth > 0 ? schemaOf(info, type.element, depth - 1, stack) : undefined
+    return {
+      offset: 0,
+      size: type.byteSize,
+      kind: 'array',
+      count: type.count,
+      fields: element ? [element] : undefined,
+    }
+  }
+  if (type.kind === 'struct') {
+    if (stack.has(typeRef)) return { offset: 0, size: type.byteSize, kind: 'struct' }
+    stack.add(typeRef)
+    const fields: ExpandField[] = []
+    if (depth > 0) {
+      for (const member of type.members) {
+        const child = schemaOf(info, member.type, depth - 1, stack)
+        if (!child) continue
+        fields.push({
+          ...child,
+          offset: member.offset,
+          size: child.size || typeByteSize(info, member.type),
+        })
+      }
+    }
+    stack.delete(typeRef)
+    return { offset: 0, size: type.byteSize, kind: 'struct', fields }
+  }
+  return { offset: 0, size: type.byteSize, kind: 'scalar' }
+}
+
+function elementSchema(info: DwarfInfo, typeRef: number, container: ContainerInfo, depth: number): ExpandField | undefined {
+  const type = unwrap(info, typeRef)
+  if (!type || type.kind !== 'struct') return undefined
+  if (container.keySize === undefined || container.valueOffset === undefined) {
+    const param = type.params?.[0]
+    if (param === undefined) return undefined
+    return schemaOf(info, param, depth, new Set())
+  }
+  const keyRef = type.params?.[0]
+  const valueRef = type.params?.[1]
+  if (keyRef === undefined || valueRef === undefined) return undefined
+  const key = schemaOf(info, keyRef, depth, new Set())
+  const value = schemaOf(info, valueRef, depth, new Set())
+  if (!key || !value) return undefined
+  return {
+    offset: 0,
+    size: container.elementSize ?? 0,
+    kind: 'struct',
+    fields: [
+      { ...key, offset: 0 },
+      { ...value, offset: container.valueOffset },
+    ],
+  }
+}
+
+function expandFileMatches(locFile: string, wanted: string): boolean {
+  if (locFile === wanted) return true
+  const base = locFile.split(/[/\\]/).pop() ?? locFile
+  return base === wanted
+}
+
+/**
+ * Copy the site of each matching locId and attach a pointer schema to the
+ * named variable. Returns expands that matched no location.
+ */
+export function applyExpands(
+  info: DwarfInfo,
+  plan: Map<number, MemoryPlanSite>,
+  entries: { locId: number; functionName: string; file: string; line: number }[],
+  expands: TraceExpandRequest[]
+): TraceExpandRequest[] {
+  const unmatched: TraceExpandRequest[] = []
+  const cloned = new Set<number>()
+  for (const expand of expands) {
+    let applied = false
+    for (const entry of entries) {
+      if (entry.line !== expand.line || !expandFileMatches(entry.file, expand.file)) continue
+      const site = plan.get(entry.locId)
+      const sub = info.subs.get(entry.functionName)
+      if (!site || !sub) continue
+      const source = sub.vars.find((variable) =>
+        variable.loc.kind === 'fbreg' && variable.name === expand.name
+      )
+      if (!source || source.loc.kind !== 'fbreg') continue
+      const index = site.vars.findIndex((variable) => variable.offset === source.loc.offset)
+      if (index < 0) continue
+      if (!cloned.has(entry.locId)) {
+        plan.set(entry.locId, {
+          ...site,
+          vars: site.vars.map((variable) => ({ ...variable })),
+        })
+        cloned.add(entry.locId)
+      }
+      const variable = plan.get(entry.locId)!.vars[index]!
+      const container = containerOf(info, source.type)
+      const elements = container?.layout === 'libcxx-tree' || container?.layout === 'libcxx-hash'
+      const schema = elements && container
+        ? elementSchema(info, source.type, container, expand.depth)
+        : schemaOf(info, source.type, expand.depth, new Set())
+      if (!schema) continue
+      variable.expand = schema
+      variable.expandDepth = expand.depth
+      variable.expandElements = elements
+      applied = true
+    }
+    if (!applied) unmatched.push(expand)
+  }
+  return unmatched
+}
+
 /**
  * Read `.debug_info` from a wasm module. Undefined when the module has no
  * DWARF. The subset is what clang -g -O0 emits for C scalars, pointers,
- * structs, and arrays.
+ * structs, arrays, and libc++ string / vector.
  */
 export function readDwarf(wasm: Uint8Array): DwarfInfo | undefined {
   const infoBytes = customSection(wasm, '.debug_info')
@@ -655,10 +901,13 @@ export function memoryPlanFor(
       const byteSize = typeByteSize(info, variable.type)
       if (byteSize <= 0) continue
       const follow = pointerFollowBytes(info, variable.type)
+      const container = containerOf(info, variable.type)
       vars.push({
         offset: variable.loc.offset,
         byteSize,
         followBytes: follow > 0 ? follow : undefined,
+        layout: container?.layout,
+        elementSize: container?.elementSize,
       })
     }
     if (vars.length === 0) continue

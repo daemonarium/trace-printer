@@ -138,8 +138,9 @@ that:
   call for the bytes behind a pointer. Scalars print as values. Pointers
   dereference one level into that snapshot. Structs and arrays lay out
   field by field, with a depth limit of 3. The first cut is in: `n = 4`,
-  `acc = 2`, and `p = { x: 5, y: 7 }` (`PRD.md` §4.4). `std::string` and
-  `std::vector` still need a libc++ layout special case. The walker does
+  `acc = 2`, and `p = { x: 5, y: 7 }` (`PRD.md` §4.4). Emscripten libc++
+  `std::string` and `std::vector` print as text (`s = "hi"`,
+  `v = [1, 2, 4]`). The walker does
   not evaluate C++ expressions and does not call functions. Virtual bases
   and vtables stay out.
 - **D, later, if the hand-rolled DIE walk is the limit.** A mature DWARF
@@ -329,8 +330,44 @@ that same snapshot. Struct and array fields print up to depth 3.
 `calc(4)` with `--trace --trace-lines --trace-locals` prints `n = 4`,
 `acc = 0` on `acc += i` and `acc = 2` on the next line, and `i` as
 0, 1, 2, 3, then 4 at the failing check. `struct.c`'s `Point*` prints
-`p = { x: 5, y: 7 }`. `std::string`, `std::vector`, and a mature DWARF
-reader (D) stay open.
+`p = { x: 5, y: 7 }`.
+
+Emscripten libc++ ABI 2 (`_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT`) is a
+printer special case. The injector stays unchanged. On wasm32 both
+`std::string` and `std::vector<T>` are 12 bytes. A short string keeps its
+characters in the object; the length is the low 7 bits of byte 11, and bit
+7 is clear. A long string sets that bit and stores a pointer at offset 0
+and a length at offset 4; the characters are read from that buffer. A
+vector is `__begin_` / `__end_` / `__cap_`, and the count is
+`(end - begin) / sizeof(T)`. The host reads that image when it samples the
+object and when a store lands in the 12 bytes or in the buffer. The
+printer shows `s = "hi"` and `v = [1, 2, 4]`. A string stops at 64
+characters and a vector at 16 elements, then `...`. `vector<bool>`,
+`wstring`, and an allocator that grows the object stay a plain struct.
+Host clang ABI 1 is out of scope. `containers.cpp`'s `play()` returns 19
+and the log contains `s = "hi"`, `longText = "hello-world-!!"`, and
+`v = [1, 2, 4]` on `fill(v);`.
+
+`std::map` and `std::set` are the same 12-byte `__tree`. The leftmost node
+is at offset 0, the element count at offset 8, and each node's value is at
+offset 16. The printer walks inorder and shows `m = {1: 2, 3: 4}` or
+`s = [1, 2, 4]`, at most 16 elements. `std::unordered_map` and
+`std::unordered_set` are the 20-byte hash table. Elements come from the
+`__first_node_` list, value at offset 8 of each node, in list order. The
+same layouts cover the multi variants. A repeated node address stops the
+walk. A comparator or hash that grows the object stays a plain struct.
+`assoc.cpp`'s `play()` returns 7.
+
+`--trace-expand=file:line:name` follows pointers of that variable on that
+line, and turns on `--trace-lines` and local capture. `--trace-depth=N`
+sets the maximum depth, default 8. A `:depth` suffix on one expand lowers
+it and cannot exceed the maximum. Each pointer hop and each nested struct
+or array costs one level. The host records bytes it followed and the
+addresses it has already seen. A second pointer to one of those addresses
+prints `0xADDR cycle` and is not read again. One expansion stops at 32
+nodes. An expand that matches no location prints one stderr line and replay
+continues. `expand.c` shows `head = { value: 1, next: { value: 2, next: 0x… cycle } }`
+at depth 4, and only one hop at depth 1. A mature DWARF reader (D) stays open.
 
 ### 4.5 Reuse, do not fork, the replay runtime
 

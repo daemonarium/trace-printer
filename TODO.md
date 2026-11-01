@@ -189,12 +189,20 @@ a release-built fixture falls back to function / block ids.
   wrote it (`$wad__traceStore`). `struct.c` prints `p.x = 5` on `p.x = 5`
   and `p.y = 7` on `p.y = 7`. `dbg_echo` exits 0 and `dbg_fail` exits 2.
   `traceLog` length is unchanged. Numbers are in `PRD.md` §4.4
-- [ ] libc++ `string` / `vector` as a special case
+- [x] libc++ `string` / `vector` as a special case. Emscripten ABI 2,
+  12-byte `std::string` and `std::vector<int>`. `containers.cpp` prints
+  `s = "hi"`, `longText = "hello-world-!!"`, and `v = [1, 2, 4]`
+- [x] libc++ `map` / `set` / `unordered_map`. `assoc.cpp` prints
+  `m = {1: 2, 3: 4}`, `s = [1, 2, 4]`, and both hash entries. `play()`
+  returns 7
+- [x] `--trace-expand=file:line:name` and `--trace-depth=N`. A repeated
+  pointer prints `cycle`. `expand.c` shows one hop at depth 1 and the
+  cycle at depth 4
 - [ ] (later) Try D: feed the walker from LLVM, libdw, or gimli
 
 **Done when:** a `-g` fixture prints source-named locals at trace points,
 and a struct field is readable from the memory snapshot. That part is met.
-libc++ layouts and D stay open.
+A mature reader (D) stays open.
 
 ---
 

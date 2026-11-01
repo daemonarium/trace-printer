@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { memoryPlanFor, readDwarf, typeByteSize } from '../../src/dwarfReader.js'
+import { containerOf, memoryPlanFor, readDwarf, typeByteSize } from '../../src/dwarfReader.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const STACK_ROOT = join(__dirname, '../../../../..')
@@ -13,6 +13,9 @@ const TOOL = join(STACK_ROOT, 'daemonarium/reflection-toolchain/sysroot/usr/loca
 const CLANG = join(TOOL, 'clang')
 const WASM_LD = join(TOOL, 'wasm-ld')
 const FIXTURES = join(STACK_ROOT, 'daemonarium/kernel/wasm-determinism/tests/fixtures')
+const SYSROOT = join(STACK_ROOT, 'daemonarium/reflection-toolchain/sysroot/emscripten/cache/sysroot')
+const LIBCXX = join(SYSROOT, 'lib/wasm32-emscripten/libc++-debug-noexcept.a')
+const LIBCXXABI = join(SYSROOT, 'lib/wasm32-emscripten/libc++abi-debug-noexcept.a')
 
 async function compile(source: string, exports: string[]): Promise<Uint8Array> {
   const dir = await mkdtemp(join(tmpdir(), 'dwarf-reader-'))
@@ -76,6 +79,7 @@ describe('dwarf reader', function () {
     expect(point).to.include({ kind: 'struct', name: 'Point', byteSize: 8 })
     if (point?.kind !== 'struct') return
     expect(point.members.map((member) => [member.name, member.offset])).to.deep.equal([['x', 0], ['y', 4]])
+    expect(point.params).to.deep.equal([])
     expect(typeByteSize(info!, read!.vars[0]!.type)).to.equal(4)
     const byValue = demo!.vars.find((variable) => variable.name === 'p')
     expect(byValue?.loc).to.deep.equal({ kind: 'fbreg', offset: 8 })
@@ -99,4 +103,73 @@ describe('dwarf reader', function () {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('reads libc++ string and vector as 12-byte containers', async function () {
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(LIBCXXABI)) {
+      this.skip()
+      return
+    }
+    const info = readDwarf(await compileContainers(join(FIXTURES, 'containers.cpp')))
+    expect(info).to.be.ok
+    const play = info!.subs.get('play')
+    const vars = new Map((play?.vars ?? []).map((variable) => [variable.name, variable]))
+    expect(typeByteSize(info!, vars.get('s')!.type)).to.equal(12)
+    expect(typeByteSize(info!, vars.get('longText')!.type)).to.equal(12)
+    expect(typeByteSize(info!, vars.get('v')!.type)).to.equal(12)
+    expect(containerOf(info!, vars.get('s')!.type)).to.deep.equal({ layout: 'libcxx-string' })
+    expect(containerOf(info!, vars.get('longText')!.type)).to.deep.equal({ layout: 'libcxx-string' })
+    expect(containerOf(info!, vars.get('v')!.type)).to.deep.equal({ layout: 'libcxx-vector', elementSize: 4 })
+  })
+
+  it('reads libc++ map, set, and unordered_map', async function () {
+    this.timeout(60_000)
+    if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(LIBCXXABI)) {
+      this.skip()
+      return
+    }
+    const info = readDwarf(await compileContainers(join(FIXTURES, 'assoc.cpp')))
+    expect(info).to.be.ok
+    const play = info!.subs.get('play')
+    const vars = new Map((play?.vars ?? []).map((variable) => [variable.name, variable]))
+    expect(typeByteSize(info!, vars.get('m')!.type)).to.equal(12)
+    expect(typeByteSize(info!, vars.get('s')!.type)).to.equal(12)
+    expect(typeByteSize(info!, vars.get('u')!.type)).to.equal(20)
+    expect(containerOf(info!, vars.get('m')!.type)).to.deep.equal({
+      layout: 'libcxx-tree',
+      elementSize: 8,
+      keySize: 4,
+      valueOffset: 4,
+    })
+    expect(containerOf(info!, vars.get('s')!.type)).to.deep.equal({ layout: 'libcxx-tree', elementSize: 4 })
+    expect(containerOf(info!, vars.get('u')!.type)).to.deep.equal({
+      layout: 'libcxx-hash',
+      elementSize: 8,
+      keySize: 4,
+      valueOffset: 4,
+    })
+  })
 })
+
+async function compileContainers(source: string): Promise<Uint8Array> {
+  const dir = await mkdtemp(join(tmpdir(), 'dwarf-cxx-'))
+  try {
+    const object = join(dir, 'unit.o')
+    const wasm = join(dir, 'unit.wasm')
+    const compiled = spawnSync(CLANG, [
+      '--target=wasm32', '-g', '-O0', '-std=c++20', '-fno-exceptions', '-fno-rtti',
+      '-nostdlib', '-nostdinc++',
+      '-isystem', join(SYSROOT, 'include/c++/v1'),
+      '-isystem', join(SYSROOT, 'include'),
+      '-c', '-o', object, source,
+    ])
+    expect(compiled.status, compiled.stderr?.toString()).to.equal(0)
+    const linked = spawnSync(WASM_LD, [
+      '--no-entry', '--allow-undefined', '--export=play', '--export=memory',
+      '-o', wasm, object, LIBCXX, LIBCXXABI,
+    ])
+    expect(linked.status, linked.stderr?.toString()).to.equal(0)
+    return new Uint8Array(await readFile(wasm))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}

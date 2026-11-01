@@ -8,6 +8,7 @@ import {
   loadSessionDir,
   loadTypeRegistryFromBytes,
   loadWaosrec,
+  containerSpan,
   frameBaseFromLogs,
   readTraceLocMap,
   readTraceLocalMap,
@@ -25,6 +26,8 @@ import {
 } from '@daemonarium/replay'
 import { CliUsageError, defaultRegistryPath, parseArgs, usage } from './args.js'
 import {
+  applyExpands,
+  containerOf,
   memoryPlanFor,
   pointeeType,
   pointerFollowBytes,
@@ -39,6 +42,7 @@ import {
   exitCodeFor,
   formatReport,
   formatReportJson,
+  renderContainer,
   renderStoredBits,
   type TraceGlobalPrint,
   type TraceLocalPrint,
@@ -182,6 +186,23 @@ function traceIndexFor(
   return { index: -1, traceAt: cursor }
 }
 
+function slotBytes(
+  memoryLog: TraceMemoryEvent[],
+  frameIndex: number,
+  locIds: Set<number>,
+  offset: number,
+  seq: number
+): Uint8Array | undefined {
+  let bytes: Uint8Array | undefined
+  for (const event of memoryLog) {
+    if (event.seq > seq) break
+    if (event.post) continue
+    if (event.frameIndex !== frameIndex || event.offset !== offset || !locIds.has(event.locId)) continue
+    bytes = event.bytes
+  }
+  return bytes
+}
+
 function pointerAddress(
   memoryLog: TraceMemoryEvent[],
   frameIndex: number,
@@ -189,12 +210,7 @@ function pointerAddress(
   offset: number,
   seq: number
 ): number | undefined {
-  let bytes: Uint8Array | undefined
-  for (const event of memoryLog) {
-    if (event.seq > seq) break
-    if (event.frameIndex !== frameIndex || event.offset !== offset || !locIds.has(event.locId)) continue
-    bytes = event.bytes
-  }
+  const bytes = slotBytes(memoryLog, frameIndex, locIds, offset, seq)
   if (!bytes || bytes.length < 4) return undefined
   return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true)
 }
@@ -218,6 +234,17 @@ function describeStore(
     if (variable.loc.kind !== 'fbreg') continue
     const byteSize = typeByteSize(dwarf, variable.type)
     const start = base + variable.loc.offset
+    const container = containerOf(dwarf, variable.type)
+    if (container && store.image) {
+      const inObject = byteSize > 0 && store.addr >= start && store.addr < start + byteSize
+      const object = slotBytes(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq)
+      const span = object ? containerSpan(object, container.layout, container.elementSize) : undefined
+      const inBuffer = !!span && store.addr >= span.addr && store.addr < span.addr + span.size
+      if (inObject || inBuffer) {
+        const value = renderContainer(dwarf, variable.type, store.image, store.truncated)
+        if (value !== undefined) return { name: variable.name, fieldPath: [], value }
+      }
+    }
     let fieldOffset: number | undefined
     let typeRef = variable.type
     if (byteSize > 0 && store.addr >= start && store.addr < start + byteSize) {
@@ -279,7 +306,17 @@ function attachMemory(
   for (const event of memoryLog) {
     const key = `${event.frameIndex}:${event.locId}:${event.seq}`
     const list = buckets.get(key) ?? []
-    list.push({ offset: event.offset, bytes: event.bytes, follow: event.follow })
+    list.push({
+      offset: event.offset,
+      bytes: event.bytes,
+      follow: event.follow,
+      image: event.image,
+      truncated: event.truncated,
+      post: event.post,
+      followed: event.followed,
+      cycles: event.cycles,
+      expandDepth: event.expandDepth,
+    })
     buckets.set(key, list)
   }
   entries.forEach((entry, index) => {
@@ -312,7 +349,7 @@ export async function main(argv: string[]): Promise<number> {
 
   const originalCode = dump.code
   const dwarf: DwarfInfo | undefined = args.trace ? readDwarf(originalCode) : undefined
-  const captureLocals = args.traceLocals || args.traceChanged
+  const captureLocals = args.traceLocals || args.traceChanged || args.traceExpands.length > 0
   const captureStores = args.traceStores || args.traceChanged
   if (args.trace) {
     dump.code = instrumentTrace(originalCode, args.traceLines, captureLocals, args.traceGlobals, captureStores)
@@ -323,6 +360,12 @@ export async function main(argv: string[]): Promise<number> {
   const memoryPlan = dwarf && locMap && (captureLocals || args.traceGlobals || captureStores)
     ? memoryPlanFor(dwarf, locMap.entries)
     : undefined
+  if (dwarf && locMap && memoryPlan && args.traceExpands.length > 0) {
+    const missed = applyExpands(dwarf, memoryPlan, locMap.entries, args.traceExpands)
+    for (const expand of missed) {
+      process.stderr.write(`trace-expand: no location for ${expand.file}:${expand.line} ${expand.name}\n`)
+    }
+  }
 
   const runtime = await ReplayRuntime.create(
     dump,

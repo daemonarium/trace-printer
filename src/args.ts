@@ -10,6 +10,13 @@ import {
 
 export type ReportFormat = 'text' | 'json'
 
+export interface TraceExpand {
+  file: string
+  line: number
+  name: string
+  depth: number
+}
+
 export interface CliArgs {
   path: string
   registry?: string
@@ -20,6 +27,8 @@ export interface CliArgs {
   traceGlobals: boolean
   traceStores: boolean
   traceChanged: boolean
+  traceExpands: TraceExpand[]
+  traceDepth: number
   traceSelection: TraceSelection
 }
 
@@ -34,6 +43,7 @@ export function usage(): string {
   return [
     'Usage: trace-printer <recording.waosrec | session-dir> [--registry <rpc_description.bin>] [--format text|json] [--trace]',
     '         [--trace-lines] [--trace-locals] [--trace-globals] [--trace-stores] [--trace-changed]',
+    '         [--trace-expand=file:line:name[:depth]] [--trace-depth=N]',
     '         [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
     '',
     'Replays a recording and prints the event timeline.',
@@ -45,6 +55,8 @@ export function usage(): string {
     'With DWARF, --trace-locals names memory variables (n = 4) from the frame at each trace point.',
     '--trace-stores records each linear-memory store. It requires --trace.',
     '--trace-changed attributes each store to the line that wrote it (p.x = 5 on that line). It requires --trace and turns on store and local capture.',
+    '--trace-expand=file:line:name follows pointers of that variable on that line. It requires --trace and turns on line and local capture.',
+    '--trace-depth=N is the deepest such follow. The default is 8. A suffix on --trace-expand lowers one variable and cannot exceed this.',
     'With no further selector, every monitor frame is included and startup is omitted.',
     '--trace-startup prints calls during _initialize / start.',
     '--trace-frame selects monitor frames. 4 is one frame, 1:4 is a range,',
@@ -75,6 +87,8 @@ export function parseArgs(argv: string[]): CliArgs {
   let traceGlobals = false
   let traceStores = false
   let traceChanged = false
+  let traceDepth: number | undefined
+  const traceExpands: { file: string; line: number; name: string; depth?: number }[] = []
   const traceSelection = emptyTraceSelection()
 
   for (let i = 0; i < argv.length; i++) {
@@ -104,6 +118,18 @@ export function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === '--trace-changed') {
       traceChanged = true
+      continue
+    }
+    const expandValue = optionValue(argv, i, arg, '--trace-expand')
+    if (expandValue) {
+      traceExpands.push(parseExpand(expandValue.value))
+      i = expandValue.next
+      continue
+    }
+    const depthValue = optionValue(argv, i, arg, '--trace-depth')
+    if (depthValue) {
+      traceDepth = parseDepth(depthValue.value)
+      i = depthValue.next
       continue
     }
     if (arg === '--trace-startup') {
@@ -144,10 +170,58 @@ export function parseArgs(argv: string[]): CliArgs {
   }
 
   if (!path) throw new CliUsageError('missing recording path')
-  if (!trace && (traceLines || traceLocals || traceGlobals || traceStores || traceChanged || !isDefaultSelection(traceSelection))) {
-    throw new CliUsageError('--trace-lines, --trace-locals, --trace-globals, --trace-stores, --trace-changed, --trace-startup, --trace-frame, and --trace-request require --trace')
+  const depthCap = traceDepth ?? 8
+  if (traceDepth !== undefined && traceExpands.length === 0) {
+    throw new CliUsageError('--trace-depth requires --trace-expand')
   }
-  return { path, registry, format, trace, traceLines, traceLocals, traceGlobals, traceStores, traceChanged, traceSelection }
+  const resolvedExpands: TraceExpand[] = traceExpands.map((expand) => {
+    if (expand.depth !== undefined && expand.depth > depthCap) {
+      throw new CliUsageError(`--trace-expand depth ${expand.depth} is above --trace-depth ${depthCap}`)
+    }
+    return { file: expand.file, line: expand.line, name: expand.name, depth: expand.depth ?? depthCap }
+  })
+  if (resolvedExpands.length > 0) {
+    traceLines = true
+    traceLocals = true
+  }
+  if (!trace && (traceLines || traceLocals || traceGlobals || traceStores || traceChanged || resolvedExpands.length > 0 || traceDepth !== undefined || !isDefaultSelection(traceSelection))) {
+    throw new CliUsageError('--trace-lines, --trace-locals, --trace-globals, --trace-stores, --trace-changed, --trace-expand, --trace-depth, --trace-startup, --trace-frame, and --trace-request require --trace')
+  }
+  return {
+    path,
+    registry,
+    format,
+    trace,
+    traceLines,
+    traceLocals,
+    traceGlobals,
+    traceStores,
+    traceChanged,
+    traceExpands: resolvedExpands,
+    traceDepth: depthCap,
+    traceSelection,
+  }
+}
+
+function parseDepth(value: string): number {
+  if (!/^[1-9]\d*$/.test(value)) throw new CliUsageError('--trace-depth needs a positive integer')
+  return Number(value)
+}
+
+function parseExpand(value: string): { file: string; line: number; name: string; depth?: number } {
+  const parts = value.split(':')
+  if (parts.length < 3) throw new CliUsageError('--trace-expand needs file:line:name[:depth]')
+  let depth: number | undefined
+  if (parts.length >= 4 && /^[1-9]\d*$/.test(parts[parts.length - 1] ?? '')) {
+    depth = Number(parts.pop())
+  }
+  const name = parts.pop() ?? ''
+  const lineText = parts.pop() ?? ''
+  const file = parts.join(':')
+  if (!file || !name || !/^[1-9]\d*$/.test(lineText)) {
+    throw new CliUsageError('--trace-expand needs file:line:name[:depth]')
+  }
+  return { file, line: Number(lineText), name, depth }
 }
 
 function optionValue(
