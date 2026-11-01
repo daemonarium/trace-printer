@@ -188,7 +188,9 @@ a release-built fixture falls back to function / block ids.
 - [x] `--trace-changed` attributes each linear-memory store to the line that
   wrote it (`$wad__traceStore`). `struct.c` prints `p.x = 5` on `p.x = 5`
   and `p.y = 7` on `p.y = 7`. `dbg_echo` exits 0 and `dbg_fail` exits 2.
-  `traceLog` length is unchanged. Numbers are in `PRD.md` §4.4
+  `traceLog` length is unchanged. Numbers are in `PRD.md` §4.4.
+  Consecutive repeats of one source line in the same call are printed
+  once when a repeat adds no value
 - [x] libc++ `string` / `vector` as a special case. Emscripten ABI 2,
   12-byte `std::string` and `std::vector<int>`. `containers.cpp` prints
   `s = "hi"`, `longText = "hello-world-!!"`, and `v = [1, 2, 4]`

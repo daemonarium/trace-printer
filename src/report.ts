@@ -869,6 +869,9 @@ interface TracePiece {
   kind: 'note' | 'trace'
   text: string
   vars: VariablePrint[]
+  functionName?: string
+  file?: string
+  line?: number
 }
 
 function writePieces(lines: string[], pieces: TracePiece[]) {
@@ -950,11 +953,16 @@ function renderTrace(input: ReportInput): RenderedTrace {
     if (!input.traceChanged) frame.opened = true
     const hit = sources.lookup(entry.file, entry.line)
     let piece: TracePiece
+    const identity = {
+      functionName: entry.functionName,
+      file: entry.file,
+      line: entry.line,
+    }
     if (!hit) {
       run.absolute = undefined
       const text = traceLine(entry)
       texts.set(entry, text)
-      piece = { kind: 'trace', text: `${indent}${text}`, vars: shown }
+      piece = { kind: 'trace', text: `${indent}${text}`, vars: shown, ...identity }
     } else {
       if (run.absolute !== hit.absolute) {
         pieces.push({ kind: 'note', text: `${indent}source: ${hit.relative}`, vars: [] })
@@ -963,8 +971,20 @@ function renderTrace(input: ReportInput): RenderedTrace {
       const text = sourceCodeLine(entry.line, hit.text, width)
       texts.set(entry, text)
       // One space past `source:`, so the file note is the leftmost line.
-      piece = { kind: 'trace', text: `${indent} ${text}`, vars: shown }
+      piece = { kind: 'trace', text: `${indent} ${text}`, vars: shown, ...identity }
     }
+    // A later copy of this line adds nothing. Keep the earlier piece so a
+    // following carry-back still lands on it.
+    const previous = frame.previous
+    const sameLine = input.traceChanged
+      && entry.line > 0
+      && previous !== undefined
+      && pieces[pieces.length - 1] === previous
+      && previous.functionName === entry.functionName
+      && previous.file === entry.file
+      && previous.line === entry.line
+    if (sameLine && shown.length === 0) return
+    if (sameLine && previous !== undefined && previous.vars.length === 0) pieces.pop()
     pieces.push(piece)
     frame.previous = piece
     frame.previousLine = entry.line

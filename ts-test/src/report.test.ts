@@ -607,6 +607,74 @@ describe('formatReport', () => {
     expect(traces[1] ?? '').to.not.include('n = 7')
   })
 
+  it('drops an empty repeat of the same source line in one call', () => {
+    const step = (
+      locId: number,
+      line: number,
+      functionName = 'hold',
+      stores?: { name: string, fieldPath: string[], value: string }[]
+    ) => ({
+      frameIndex: 0,
+      locId,
+      functionName,
+      blockName: '',
+      instructionOffset: locId,
+      file: '',
+      line,
+      column: 0,
+      manaUsed: 0,
+      stores,
+    })
+    const textOf = (trace: ReturnType<typeof step>[], traceChanged = true) => formatReport(input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      traceChanged,
+      trace,
+    }))
+    const blocks = (text: string) => (text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? '')
+      .split('\n')
+      .filter((line) => line.includes('block=#'))
+
+    const filled = textOf([
+      step(1, 22),
+      step(2, 22, 'hold', [{ name: 'mask', fieldPath: [], value: '8' }]),
+    ])
+    expect(blocks(filled).map((line) => /block=#(\d+)/.exec(line)?.[1])).to.deep.equal(['2'])
+    expect(filled).to.include('mask = 8')
+    expect(filled).to.include('printed: 2 block entries')
+
+    const both = textOf([
+      step(1, 22, 'hold', [{ name: 'mask', fieldPath: [], value: '8' }]),
+      step(2, 22, 'hold', [{ name: 'mask', fieldPath: [], value: '16' }]),
+    ])
+    expect(blocks(both).map((line) => /block=#(\d+)/.exec(line)?.[1])).to.deep.equal(['1', '2'])
+    expect(both).to.include('mask = 8')
+    expect(both).to.include('mask = 16')
+
+    const empty = textOf([step(1, 22), step(2, 22), step(3, 22)])
+    expect(blocks(empty).map((line) => /block=#(\d+)/.exec(line)?.[1])).to.deep.equal(['1'])
+
+    const split = textOf([step(1, 22), step(2, 21), step(3, 22)])
+    expect(blocks(split).map((line) => /block=#(\d+)/.exec(line)?.[1])).to.deep.equal(['1', '2', '3'])
+
+    const other = textOf([step(1, 22), step(2, 22, 'other'), step(3, 22)])
+    expect(blocks(other).map((line) => /block=#(\d+)/.exec(line)?.[1])).to.deep.equal(['1', '2', '3'])
+
+    const reentry = textOf([step(1, 22), step(1, 22)])
+    expect(blocks(reentry).map((line) => /block=#(\d+)/.exec(line)?.[1])).to.deep.equal(['1', '1'])
+
+    const off = textOf([step(1, 22), step(2, 22)], false)
+    expect(blocks(off).map((line) => /block=#(\d+)/.exec(line)?.[1])).to.deep.equal(['1', '2'])
+
+    const json = formatReportJson(input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      traceChanged: true,
+      trace: [step(1, 22), step(2, 22)],
+    }))
+    expect(JSON.parse(json).trace).to.have.length(2)
+  })
+
   it('keeps a char pointer as an address when a later line follows the character', () => {
     const charType = 1
     const constChar = 2

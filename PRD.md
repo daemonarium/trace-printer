@@ -320,7 +320,9 @@ The `locId` is the source line that contains the store, not an inner block.
 base is known, and prints the field on the writing line: `p.x = 5` sits on
 `p.x = 5`, not on the next line. A pointer spill prints the pointee
 (`p = { x: 5, y: 7 }` on `int read(struct Point* p)`). A value that is only
-read is printed once, on its first line. On `dbg_echo` the store-traced
+read is printed once, on its first line. Consecutive repeats of one
+source line in the same call are printed once when a repeat adds no
+value. On `dbg_echo` the store-traced
 module is 1266381 bytes; `traceLog` stays 39379 and `storeLog` is 44086,
 exit 0. On `dbg_fail` the size is 1266700; `traceLog` stays 41355 and
 `storeLog` is 46077, exit 2.
