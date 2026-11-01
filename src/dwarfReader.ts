@@ -3,6 +3,7 @@ import {
   type ExpandField,
   type MemoryPlanSite,
   type MemoryPlanVar,
+  type NestedContainerPlan,
 } from '@daemonarium/replay'
 
 const DW_TAG_ARRAY = 0x01
@@ -784,6 +785,23 @@ function alignUp(value: number, align: number): number {
   return (value + align - 1) & ~(align - 1)
 }
 
+/** Alignment of a type. A struct uses its members, so a 12-byte vector stays 4 on wasm32. */
+function typeAlign(info: DwarfInfo, typeRef: number, seen = new Set<number>()): number {
+  const type = unwrap(info, typeRef)
+  if (!type) return 1
+  if (type.kind === 'base' || type.kind === 'pointer') return naturalAlign(type.byteSize || 1)
+  if (type.kind === 'array') return typeAlign(info, type.element, seen)
+  if (type.kind === 'struct') {
+    if (seen.has(typeRef) || type.members.length === 0) return naturalAlign(type.byteSize || 1)
+    seen.add(typeRef)
+    let align = 1
+    for (const member of type.members) align = Math.max(align, typeAlign(info, member.type, seen))
+    seen.delete(typeRef)
+    return align
+  }
+  return 1
+}
+
 /**
  * libc++ containers on wasm32 ABI 2. String, vector, map, and set are 12
  * bytes. unordered_map and unordered_set are 20. A stateful comparator or
@@ -818,14 +836,69 @@ export function containerOf(info: DwarfInfo, typeRef: number): ContainerInfo | u
   const keySize = keyRef !== undefined ? typeByteSize(info, keyRef) : 0
   const valueSize = valueRef !== undefined ? typeByteSize(info, valueRef) : 0
   if (keySize <= 0 || valueSize <= 0) return undefined
-  const valueOffset = alignUp(keySize, naturalAlign(valueSize))
-  const elementSize = alignUp(valueOffset + valueSize, Math.max(naturalAlign(keySize), naturalAlign(valueSize)))
+  const keyAlign = keyRef !== undefined ? typeAlign(info, keyRef) : 1
+  const valueAlign = valueRef !== undefined ? typeAlign(info, valueRef) : 1
+  const valueOffset = alignUp(keySize, valueAlign)
+  const elementSize = alignUp(valueOffset + valueSize, Math.max(keyAlign, valueAlign))
   return {
     layout: hashed ? 'libcxx-hash' : 'libcxx-tree',
     elementSize,
     keySize,
     valueOffset,
   }
+}
+
+/**
+ * Containers inside each element of this container, up to depth levels.
+ * The container's own elements are not a level. A string's image is its
+ * characters, so a string has no children.
+ */
+export function elementNests(info: DwarfInfo, typeRef: number, depth: number): NestedContainerPlan[] {
+  if (depth <= 0) return []
+  const container = containerOf(info, typeRef)
+  if (!container) return []
+  return nestsInElements(info, typeRef, container, depth)
+}
+
+function nestsInElements(
+  info: DwarfInfo,
+  typeRef: number,
+  container: ContainerInfo,
+  depth: number
+): NestedContainerPlan[] {
+  if (depth <= 0 || container.layout === 'libcxx-string') return []
+  const type = unwrap(info, typeRef)
+  if (!type || type.kind !== 'struct') return []
+  const keyed = container.keySize !== undefined && container.valueOffset !== undefined
+  if (!keyed) {
+    const param = type.params?.[0]
+    if (param === undefined) return []
+    return nestOf(info, param, 0, depth)
+  }
+  const nests: NestedContainerPlan[] = []
+  const keyRef = type.params?.[0]
+  const valueRef = type.params?.[1]
+  if (keyRef !== undefined) nests.push(...nestOf(info, keyRef, 0, depth))
+  if (valueRef !== undefined) nests.push(...nestOf(info, valueRef, container.valueOffset ?? 0, depth))
+  return nests
+}
+
+function nestOf(info: DwarfInfo, typeRef: number, offset: number, depth: number): NestedContainerPlan[] {
+  if (depth <= 0) return []
+  const container = containerOf(info, typeRef)
+  const type = unwrap(info, typeRef)
+  if (!container || !type || type.kind !== 'struct') return []
+  const children = nestsInElements(info, typeRef, container, depth - 1)
+  const plan: NestedContainerPlan = {
+    offset,
+    byteSize: type.byteSize,
+    layout: container.layout,
+  }
+  if (container.elementSize !== undefined) plan.elementSize = container.elementSize
+  if (container.keySize !== undefined) plan.keySize = container.keySize
+  if (container.valueOffset !== undefined) plan.valueOffset = container.valueOffset
+  if (children.length > 0) plan.children = children
+  return [plan]
 }
 
 function schemaOf(
@@ -953,6 +1026,8 @@ export function applyExpands(
       variable.expand = schema
       variable.expandDepth = expand.depth
       variable.expandElements = elements
+      const nests = elementNests(info, source.type, expand.depth)
+      variable.nests = nests.length > 0 ? nests : undefined
       applied = true
     }
     if (!applied) unmatched.push(expand)
@@ -1213,7 +1288,8 @@ function uniquePtrExpand(info: DwarfInfo, typeRef: number, byteSize: number): Ex
  */
 export function memoryPlanFor(
   info: DwarfInfo,
-  entries: { locId: number; functionName: string }[]
+  entries: { locId: number; functionName: string }[],
+  depth = 8
 ): Map<number, MemoryPlanSite> {
   const locIds = new Map<string, number[]>()
   for (const entry of entries) {
@@ -1243,12 +1319,14 @@ export function memoryPlanFor(
       }
       const follow = pointerFollowBytes(info, variable.type)
       const container = containerOf(info, variable.type)
+      const nests = elementNests(info, variable.type, depth)
       vars.push({
         offset: variable.loc.offset,
         byteSize,
         followBytes: follow > 0 ? follow : undefined,
         layout: container?.layout,
         elementSize: container?.elementSize,
+        nests: nests.length > 0 ? nests : undefined,
       })
     }
     if (vars.length === 0) continue

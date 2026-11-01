@@ -260,7 +260,7 @@ function describeStore(
       const span = object ? containerSpan(object, container.layout, container.elementSize) : undefined
       const inBuffer = !!span && store.addr >= span.addr && store.addr < span.addr + span.size
       if (inObject || inBuffer) {
-        const value = renderContainer(dwarf, variable.type, store.image, store.truncated)
+        const value = renderContainer(dwarf, variable.type, store.image, store.truncated, undefined, undefined, store.elements)
         if (value !== undefined) return { name: variable.name, fieldPath: [], value, slot: true, declLine: variable.declLine }
       }
     }
@@ -392,6 +392,7 @@ function attachMemory(
       follow: event.follow,
       image: event.image,
       truncated: event.truncated,
+      elements: event.elements,
       post: event.post,
       followed: event.followed,
       cycles: event.cycles,
@@ -438,7 +439,7 @@ export async function main(argv: string[]): Promise<number> {
   const localMap = captureLocals ? readTraceLocalMap(dump.code) : undefined
   const globalMap = args.traceGlobals ? readTraceGlobalMap(dump.code) : undefined
   const memoryPlan = dwarf && locMap && (captureLocals || args.traceGlobals || captureStores)
-    ? memoryPlanFor(dwarf, locMap.entries)
+    ? memoryPlanFor(dwarf, locMap.entries, args.traceDepth)
     : undefined
   if (dwarf && locMap && memoryPlan && args.traceExpands.length > 0) {
     const missed = applyExpands(dwarf, memoryPlan, locMap.entries, args.traceExpands)

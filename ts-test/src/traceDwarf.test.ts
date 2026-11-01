@@ -139,6 +139,7 @@ function namedTimeline(
               follow: read.follow,
               image: read.image,
               truncated: read.truncated,
+              elements: read.elements,
               followed: read.followed,
               cycles: read.cycles,
               expandDepth: read.expandDepth,
@@ -156,6 +157,7 @@ function namedTimeline(
             follow: read.follow,
             image: read.image,
             truncated: read.truncated,
+            elements: read.elements,
             followed: read.followed,
             cycles: read.cycles,
             expandDepth: read.expandDepth,
@@ -176,6 +178,7 @@ function namedTimeline(
         let follow: Uint8Array | undefined
         let image: Uint8Array | undefined
         let truncated: boolean | undefined
+        let elements: TraceStoreEvent['elements']
         if (site && memory instanceof WebAssembly.Memory) {
           const base = frameBaseFromLogs(site, storeSeq, 0, localLog, [])
           if (base !== undefined) {
@@ -183,9 +186,10 @@ function namedTimeline(
             follow = extra.follow
             image = extra.image
             truncated = extra.truncated
+            elements = extra.elements
           }
         }
-        storeLog.push({ seq: storeSeq, frameIndex: 0, locId, addr, size, bits: packed, follow, image, truncated })
+        storeLog.push({ seq: storeSeq, frameIndex: 0, locId, addr, size, bits: packed, follow, image, truncated, elements })
       },
     },
   })
@@ -385,7 +389,7 @@ describe('dwarf source lines', function () {
     const original = await compileContainers()
     const traced = instrumentTrace(original, true, true, true, true)
     const run = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), true)
-    expect(run.result, run.text).to.equal(2 + 14 + 3)
+    expect(run.result, run.text).to.equal(2 + 14 + 3 + 2 + 1)
     const timeline = run.text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
     const lines = timeline.split('\n')
     const row = (snippet: string) => lines.find((line) => line.includes(snippet))
@@ -395,6 +399,8 @@ describe('dwarf source lines', function () {
     expect(timeline, run.text).to.match(/s = "hi"\s*$/m)
     expect(timeline, run.text).to.match(/longText = "hello-world-!!"\s*$/m)
     expect(row('fill(v);'), run.text).to.match(/fill\(v\);\s+v = \[1, 2, 4\]\s*$/)
+    expect(timeline, run.text).to.match(/nested = \[\[1, 2\], \[3\]\]/)
+    expect(timeline, run.text).to.match(/texts = \["hello-world-!!"\]/)
   })
 
   it('prints a map, a set, and an unordered_map', async function () {
@@ -406,12 +412,13 @@ describe('dwarf source lines', function () {
     const original = await compileAssoc()
     const traced = instrumentTrace(original, true, true, true, true)
     const run = namedTimeline(original, traced, (exports) => (exports.play as () => number)(), true)
-    expect(run.result, run.text).to.equal(2 + 3 + 2)
+    expect(run.result, run.text).to.equal(2 + 3 + 2 + 1)
     const timeline = run.text.split('timeline:\n')[1]?.split('\n\nmessages:')[0] ?? ''
     expect(timeline, run.text).to.match(/m = \{1: 2, 3: 4\}/)
     expect(timeline, run.text).to.match(/s = \[1, 2, 4\]/)
     expect(timeline, run.text).to.match(/u = \{[^}\n]*1: 2/)
     expect(timeline, run.text).to.match(/u = \{[^}\n]*3: 4/)
+    expect(timeline, run.text).to.match(/mv = \{1: \[2, 4\]\}/)
   })
 
   it('prints a derived field, a string vector, a tuple, an optional, and a pointer', async function () {

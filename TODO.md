@@ -193,13 +193,16 @@ a release-built fixture falls back to function / block ids.
   once when a repeat adds no value
 - [x] libc++ `string` / `vector` as a special case. Emscripten ABI 2,
   12-byte `std::string` and `std::vector<int>`. `containers.cpp` prints
-  `s = "hi"`, `longText = "hello-world-!!"`, and `v = [1, 2, 4]`
+  `s = "hi"`, `longText = "hello-world-!!"`, `v = [1, 2, 4]`,
+  `nested = [[1, 2], [3]]`, and `texts = ["hello-world-!!"]`.
+  `play()` returns 22
 - [x] libc++ `map` / `set` / `unordered_map`. `assoc.cpp` prints
-  `m = {1: 2, 3: 4}`, `s = [1, 2, 4]`, and both hash entries. `play()`
-  returns 7
+  `m = {1: 2, 3: 4}`, `s = [1, 2, 4]`, both hash entries, and
+  `mv = {1: [2, 4]}`. `play()` returns 8
 - [x] `--trace-expand=file:line:name` and `--trace-depth=N`. A repeated
   pointer prints `cycle`. `expand.c` shows one hop at depth 1 and the
-  cycle at depth 4
+  cycle at depth 4. The same depth limits nested containers, and
+  `--trace-depth` works with `--trace` alone
 - [x] Loc-map `\xx` names join DWARF (`run\28\29` → `run`). An overload
   whose formal types do not match gets no plan. `fn=` prints the
   unescaped name. Signatures are normalized (const, void, a default
@@ -215,7 +218,7 @@ a release-built fixture falls back to function / block ids.
   with only unnamed formals does not print the frame-pointer local
 - [x] `containerOf` matches the outer template. `vector<string>` is a
   vector of 12-byte elements. A short string element prints from those
-  bytes
+  bytes. A nested container is read down to `--trace-depth`
 - [x] Unions, nested types, and non-virtual bases. `names.cpp` shows
   `base` and `extra`, `7` and `8` in the tuple, and `11` in the optional.
   `unique_ptr` shows an address

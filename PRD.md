@@ -350,11 +350,17 @@ vector is `__begin_` / `__end_` / `__cap_`, and the count is
 `(end - begin) / sizeof(T)`. The host reads that image when it samples the
 object and when a store lands in the 12 bytes or in the buffer. The
 printer shows `s = "hi"` and `v = [1, 2, 4]`. A string stops at 64
-characters and a vector at 16 elements, then `...`. `vector<bool>`,
+characters and a vector at 16 elements, then `...`. A container inside an
+element is read the same way, and one such container costs one
+`--trace-depth` level (default 8). `vector<vector<int>>` prints
+`[[1, 2], [3]]`. A long string element prints in quotes. Past the depth
+the next container stays a struct and a long string stays `0xADDR/len`.
+`vector<bool>`,
 `wstring`, and an allocator that grows the object stay a plain struct.
-Host clang ABI 1 is out of scope. `containers.cpp`'s `play()` returns 19
-and the log contains `s = "hi"`, `longText = "hello-world-!!"`, and
-`v = [1, 2, 4]` on `fill(v);`.
+Host clang ABI 1 is out of scope. `containers.cpp`'s `play()` returns 22
+and the log contains `s = "hi"`, `longText = "hello-world-!!"`,
+`v = [1, 2, 4]` on `fill(v);`, `nested = [[1, 2], [3]]`, and
+`texts = ["hello-world-!!"]`.
 
 `std::map` and `std::set` are the same 12-byte `__tree`. The leftmost node
 is at offset 0, the element count at offset 8, and each node's value is at
@@ -364,13 +370,14 @@ offset 16. The printer walks inorder and shows `m = {1: 2, 3: 4}` or
 `__first_node_` list, value at offset 8 of each node, in list order. The
 same layouts cover the multi variants. A repeated node address stops the
 walk. A comparator or hash that grows the object stays a plain struct.
-`assoc.cpp`'s `play()` returns 7.
+`assoc.cpp`'s `play()` returns 8, including `mv = {1: [2, 4]}`.
 
 `--trace-expand=file:line:name` follows pointers of that variable on that
 line, and turns on `--trace-lines` and local capture. `--trace-depth=N`
-sets the maximum depth, default 8. A `:depth` suffix on one expand lowers
-it and cannot exceed the maximum. Each pointer hop and each nested struct
-or array costs one level. The host records bytes it followed and the
+sets the maximum depth, default 8, and it works with `--trace` alone.
+A `:depth` suffix on one expand lowers
+it and cannot exceed the maximum. Each pointer hop, each nested struct
+or array, and each nested container costs one level. The host records bytes it followed and the
 addresses it has already seen. A second pointer to one of those addresses
 prints `0xADDR cycle` and is not read again. One expansion stops at 32
 nodes. An expand that matches no location prints one stderr line and replay
@@ -399,8 +406,8 @@ is cut off before the `DW_AT_name` lookup. The `findSubprogram` result is
 cached for that module. `containerOf` classifies
 the outer template, after one `std::__2::` or `std::` prefix, so
 `vector<string>` is a vector of 12-byte elements and not a string. A short
-string element is read from those bytes. A long one prints `0xADDR/len`.
-Nested container buffers are not walked. Unions share the struct path,
+string element is read from those bytes. A long one is read from its
+buffer, down to `--trace-depth`. Unions share the struct path,
 including members that overlap. Nested type DIEs are collected, and method
 subprograms stay out of the function map. A second pass copies non-virtual
 base members in at the base offset. An empty base adds nothing, and a base

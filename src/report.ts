@@ -5,6 +5,7 @@ import {
   num,
 } from '@daemonarium/replay'
 import type {
+  ContainerNode,
   DecodedFrame,
   EnrichedStreamMessage,
   RecordingDump,
@@ -12,6 +13,7 @@ import type {
 } from '@daemonarium/replay'
 import {
   containerOf,
+  elementNests,
   findSubprogram,
   libcxxValueKind,
   sourceFileMatches,
@@ -71,6 +73,8 @@ export interface TraceMemoryPrint {
   follow?: Uint8Array
   image?: Uint8Array
   truncated?: boolean
+  /** Nested containers inside each element of image, in plan order. */
+  elements?: ContainerNode[][]
   /** State after this line, sampled at the next trace of the same activation. */
   post?: boolean
   followed?: { addr: number; bytes: Uint8Array }[]
@@ -429,7 +433,8 @@ export function renderContainer(
   image: Uint8Array | undefined,
   truncated?: boolean,
   expand?: ExpandView,
-  objectBytes?: Uint8Array
+  objectBytes?: Uint8Array,
+  elements?: ContainerNode[][]
 ): string | undefined {
   const container = containerOf(info, typeRef)
   if (!container) return undefined
@@ -448,19 +453,25 @@ export function renderContainer(
   const count = Math.floor(image.length / elementSize)
   const keyed = container.keySize !== undefined && container.valueOffset !== undefined
   const valueRef = keyed && element?.kind === 'struct' ? element.params?.[1] : undefined
+  const plans = elementNests(info, typeRef, 1)
   if (keyed && valueRef !== undefined) {
     const parts: string[] = []
     for (let index = 0; index < count; index++) {
       const slice = image.subarray(index * elementSize, (index + 1) * elementSize)
+      const row = elements?.[index]
+      let cursor = 0
+      const keyNest = plans[cursor]?.offset === 0 ? row?.[cursor++] : undefined
+      const valueNest = cursor < plans.length ? row?.[cursor] : undefined
       const key = renderNode(
         info,
         param,
         slice.subarray(0, container.keySize),
         undefined,
         depth,
-        undefined,
-        undefined,
-        expand
+        keyNest?.image,
+        keyNest?.truncated,
+        expand,
+        keyNest?.elements
       )
       const value = renderNode(
         info,
@@ -468,9 +479,10 @@ export function renderContainer(
         slice.subarray(container.valueOffset, container.valueOffset + (elementSize - container.valueOffset)),
         undefined,
         depth,
-        undefined,
-        undefined,
-        expand
+        valueNest?.image,
+        valueNest?.truncated,
+        expand,
+        valueNest?.elements
       )
       parts.push(`${formatNode(key)}: ${formatNode(value)}`)
     }
@@ -480,7 +492,18 @@ export function renderContainer(
   const items: ValueNode[] = []
   for (let index = 0; index < count; index++) {
     const slice = image.subarray(index * elementSize, (index + 1) * elementSize)
-    items.push(renderNode(info, param, slice, undefined, depth, undefined, undefined, expand))
+    const nest = plans.length > 0 ? elements?.[index]?.[0] : undefined
+    items.push(renderNode(
+      info,
+      param,
+      slice,
+      undefined,
+      depth,
+      nest?.image,
+      nest?.truncated,
+      expand,
+      nest?.elements
+    ))
   }
   if (truncated) items.push({ kind: 'scalar', text: '...' })
   return formatNode({ kind: 'array', items })
@@ -579,9 +602,10 @@ function renderNode(
   depth: number,
   image?: Uint8Array,
   truncated?: boolean,
-  expand?: ExpandView
+  expand?: ExpandView,
+  elements?: ContainerNode[][]
 ): ValueNode {
-  const containerText = renderContainer(info, typeRef, image, truncated, expand, bytes)
+  const containerText = renderContainer(info, typeRef, image, truncated, expand, bytes, elements)
   if (containerText !== undefined) return { kind: 'scalar', text: containerText }
   const type = unwrapType(info, typeRef)
   if (!type) return { kind: 'scalar', text: readSignedBytes(bytes, bytes.length).toString() }
@@ -709,10 +733,11 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry, firstTrace: bo
     follow?: Uint8Array,
     image?: Uint8Array,
     truncated?: boolean,
-    expand?: ExpandView
+    expand?: ExpandView,
+    elements?: ContainerNode[][]
   ) => {
     const depth = expand ? expand.depth : VALUE_DEPTH
-    const node = renderNode(info, variable.type, bytes, follow, depth, image, truncated, expand)
+    const node = renderNode(info, variable.type, bytes, follow, depth, image, truncated, expand, elements)
     prints.push({
       name: variable.name,
       type: typeLabel(info, variable.type),
@@ -733,7 +758,7 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry, firstTrace: bo
       for (const read of entry.memory ?? []) {
         if (read.post) continue
         if (read.offset === variable.loc.offset) {
-          push(variable, read.bytes, pointedFollow(info, variable, read.follow), read.image, read.truncated, expandViewOf(read))
+          push(variable, read.bytes, pointedFollow(info, variable, read.follow), read.image, read.truncated, expandViewOf(read), read.elements)
         }
       }
     } else if (variable.loc.kind === 'local') {
@@ -872,6 +897,23 @@ function sameImage(left: Uint8Array | undefined, right: Uint8Array | undefined):
   return true
 }
 
+function sameElements(left: ContainerNode[][] | undefined, right: ContainerNode[][] | undefined): boolean {
+  if (!left && !right) return true
+  if (!left || !right || left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]!
+    const b = right[index]!
+    if (a.length !== b.length) return false
+    for (let nest = 0; nest < a.length; nest++) {
+      const one = a[nest]!
+      const other = b[nest]!
+      if (!sameImage(one.image, other.image) || !!one.truncated !== !!other.truncated) return false
+      if (!sameElements(one.elements, other.elements)) return false
+    }
+  }
+  return true
+}
+
 /** End-of-line container image, when it differs from the snapshot at the start of the line. */
 function promoteContainerPosts(entry: TraceReportEntry, info: DwarfInfo | undefined): void {
   if (!info) return
@@ -884,8 +926,13 @@ function promoteContainerPosts(entry: TraceReportEntry, info: DwarfInfo | undefi
     const after = reads.filter((read) => read.post).at(-1)
     if (!after) continue
     const before = reads.filter((read) => !read.post).at(-1)
-    if (before && sameImage(before.image, after.image) && !!before.truncated === !!after.truncated) continue
-    const value = renderContainer(info, variable.type, after.image, after.truncated, expandViewOf(after))
+    if (
+      before
+      && sameImage(before.image, after.image)
+      && sameElements(before.elements, after.elements)
+      && !!before.truncated === !!after.truncated
+    ) continue
+    const value = renderContainer(info, variable.type, after.image, after.truncated, expandViewOf(after), undefined, after.elements)
     if (value === undefined) continue
     posts.push({ name: variable.name, fieldPath: [], value })
   }

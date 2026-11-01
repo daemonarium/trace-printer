@@ -61,7 +61,7 @@ export function usage(): string {
     '--trace-stores records each linear-memory store. It requires --trace.',
     '--trace-changed attributes each store to the line that wrote it (p.x = 5 on that line). It requires --trace and turns on store and local capture.',
     '--trace-expand=file:line:name follows pointers of that variable on that line. It requires --trace and turns on line and local capture.',
-    '--trace-depth=N is the deepest such follow. The default is 8. A suffix on --trace-expand lowers one variable and cannot exceed this.',
+    '--trace-depth=N is how far a nested container or an expanded pointer is followed. The default is 8. A suffix on --trace-expand lowers one variable and cannot exceed this.',
     'With no further selector, every monitor frame is included and startup is omitted.',
     '--trace-startup prints calls during _initialize / start.',
     '--trace-frame selects monitor frames. 4 is one frame, 1:4 is a range,',
@@ -196,9 +196,6 @@ export function parseArgs(argv: string[]): CliArgs {
 
   if (!path) throw new CliUsageError('missing recording path')
   const depthCap = traceDepth ?? 8
-  if (traceDepth !== undefined && traceExpands.length === 0) {
-    throw new CliUsageError('--trace-depth requires --trace-expand')
-  }
   const resolvedExpands: TraceExpand[] = traceExpands.map((expand) => {
     if (expand.depth !== undefined && expand.depth > depthCap) {
       throw new CliUsageError(`--trace-expand depth ${expand.depth} is above --trace-depth ${depthCap}`)

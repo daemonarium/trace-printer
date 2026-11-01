@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   containerOf,
+  elementNests,
   findSubprogram,
   memoryPlanFor,
   readDwarf,
@@ -313,6 +314,72 @@ describe('dwarf reader', function () {
     expect(malloc?.vars.find((variable) => variable.name === 'size')?.paramIndex).to.equal(0)
     const deleted = findSubprogram(info!, 'operator delete\\28void*\\2C\\20unsigned\\20long\\29')
     expect(deleted?.vars.some((variable) => variable.name === 'pointer')).to.equal(true)
+  })
+
+  it('plans one nest per nested container down to the given depth', () => {
+    const intType = 1
+    const pointer = 8
+    const vectorInt = 2
+    const vectorVector = 3
+    const stringType = 4
+    const vectorString = 5
+    const vectorVectorString = 6
+    const mapType = 7
+    const vector = (ref: number, name: string, param: number) => ({
+      kind: 'struct' as const,
+      name,
+      byteSize: 12,
+      members: [{ name: '__begin_', type: pointer, offset: 0 }],
+      params: [param],
+    })
+    const info: DwarfInfo = {
+      types: new Map([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }],
+        [pointer, { kind: 'pointer', type: intType, byteSize: 4 }],
+        [vectorInt, vector(vectorInt, 'std::__2::vector<int, std::__2::allocator<int>>', intType)],
+        [vectorVector, vector(vectorVector, 'std::__2::vector<std::__2::vector<int>>', vectorInt)],
+        [stringType, {
+          kind: 'struct',
+          name: 'std::__2::basic_string<char, std::__2::char_traits<char>, std::__2::allocator<char>>',
+          byteSize: 12,
+          members: [],
+        }],
+        [vectorString, vector(vectorString, 'std::__2::vector<std::__2::basic_string<char>>', stringType)],
+        [vectorVectorString, vector(vectorVectorString, 'std::__2::vector<std::__2::vector<std::__2::basic_string<char>>>', vectorString)],
+        [mapType, {
+          kind: 'struct',
+          name: 'std::__2::map<int, std::__2::vector<int>>',
+          byteSize: 12,
+          members: [],
+          params: [intType, vectorInt],
+        }],
+      ]),
+      subs: new Map(),
+    }
+    expect(elementNests(info, vectorInt, 8)).to.deep.equal([])
+    expect(elementNests(info, vectorVector, 8)).to.deep.equal([{
+      offset: 0,
+      byteSize: 12,
+      layout: 'libcxx-vector',
+      elementSize: 4,
+    }])
+    expect(elementNests(info, vectorVectorString, 1)).to.deep.equal([{
+      offset: 0,
+      byteSize: 12,
+      layout: 'libcxx-vector',
+      elementSize: 12,
+    }])
+    expect(elementNests(info, vectorVectorString, 2)[0]?.children).to.deep.equal([{
+      offset: 0,
+      byteSize: 12,
+      layout: 'libcxx-string',
+    }])
+    expect(elementNests(info, mapType, 8)).to.deep.equal([{
+      offset: 4,
+      byteSize: 12,
+      layout: 'libcxx-vector',
+      elementSize: 4,
+    }])
   })
 })
 

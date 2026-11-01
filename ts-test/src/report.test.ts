@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { kernelApi } from '@daemonarium/kernel'
-import { encodeMonitorFrame, parseMonitorFrames } from '@daemonarium/replay'
+import { containerImage, encodeMonitorFrame, parseMonitorFrames } from '@daemonarium/replay'
 import type { DecodedFrame, RecordingDump } from '@daemonarium/replay'
 import { parseArgs, CliUsageError } from '../../src/args.js'
 import {
@@ -272,6 +272,101 @@ describe('formatReport', () => {
     long[4] = 6
     long[11] = 0x80
     expect(renderContainer(info, stringType, undefined, false, undefined, long)).to.equal('0x10/6')
+  })
+
+  it('prints a nested vector and a long string from their element images', () => {
+    const intType = 1
+    const vectorInt = 2
+    const vectorVector = 3
+    const stringType = 4
+    const vectorString = 5
+    const info = {
+      types: new Map<number, { kind: 'base' | 'struct'; name: string; encoding?: number; byteSize: number; members: never[]; params?: number[] }>([
+        [intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4, members: [] }],
+        [vectorInt, {
+          kind: 'struct',
+          name: 'std::__2::vector<int>',
+          byteSize: 12,
+          members: [],
+          params: [intType],
+        }],
+        [vectorVector, {
+          kind: 'struct',
+          name: 'std::__2::vector<std::__2::vector<int>>',
+          byteSize: 12,
+          members: [],
+          params: [vectorInt],
+        }],
+        [stringType, {
+          kind: 'struct',
+          name: 'std::__2::basic_string<char, std::__2::char_traits<char>, std::__2::allocator<char>>',
+          byteSize: 12,
+          members: [],
+        }],
+        [vectorString, {
+          kind: 'struct',
+          name: 'std::__2::vector<std::__2::basic_string<char>>',
+          byteSize: 12,
+          members: [],
+          params: [stringType],
+        }],
+      ]),
+      subs: new Map(),
+    }
+    const ints = new Uint8Array([1, 0, 0, 0, 2, 0, 0, 0])
+    const tail = new Uint8Array([3, 0, 0, 0])
+    expect(renderContainer(info, vectorVector, new Uint8Array(24), false, undefined, undefined, [
+      [{ image: ints }],
+      [{ image: tail }],
+    ])).to.equal('[[1, 2], [3]]')
+    const chars = new TextEncoder().encode('hello-world-!!')
+    expect(renderContainer(info, vectorString, new Uint8Array(12), false, undefined, undefined, [
+      [{ image: chars }],
+    ])).to.equal('["hello-world-!!"]')
+
+    const memory = new Uint8Array(80)
+    const write = (offset: number, value: number) => {
+      new DataView(memory.buffer).setUint32(offset, value, true)
+    }
+    write(48, 1)
+    write(52, 2)
+    write(64, 3)
+    write(16, 48)
+    write(20, 56)
+    write(24, 56)
+    write(28, 64)
+    write(32, 68)
+    write(36, 68)
+    write(0, 16)
+    write(4, 40)
+    write(8, 40)
+    const vectors = containerImage(memory, memory.subarray(0, 12), 'libcxx-vector', 12, 0, [{
+      offset: 0,
+      byteSize: 12,
+      layout: 'libcxx-vector',
+      elementSize: 4,
+    }])
+    expect([...(vectors.elements?.[0]?.[0]?.image ?? [])]).to.deep.equal([...ints])
+    expect([...(vectors.elements?.[1]?.[0]?.image ?? [])]).to.deep.equal([...tail])
+
+    const text = new Uint8Array(48)
+    const put = (offset: number, value: number) => {
+      new DataView(text.buffer).setUint32(offset, value, true)
+    }
+    const letters = new TextEncoder().encode('hello-world-!!')
+    text.set(letters, 32)
+    put(16, 32)
+    put(20, letters.length)
+    text[27] = 0x80
+    put(0, 16)
+    put(4, 28)
+    put(8, 28)
+    const strings = containerImage(text, text.subarray(0, 12), 'libcxx-vector', 12, 0, [{
+      offset: 0,
+      byteSize: 12,
+      layout: 'libcxx-string',
+    }])
+    expect(new TextDecoder().decode(strings.elements?.[0]?.[0]?.image ?? new Uint8Array())).to.equal('hello-world-!!')
   })
 
   it('prints raw local values under the trace line', () => {
@@ -1629,7 +1724,7 @@ describe('parseArgs', () => {
       '--trace-depth=4',
       '--trace-expand=scene.cpp:88:root:6',
     ])).to.throw(CliUsageError)
-    expect(() => parseArgs(['rec.waosrec', '--trace', '--trace-depth=4'])).to.throw(CliUsageError)
+    expect(parseArgs(['rec.waosrec', '--trace', '--trace-depth=4']).traceDepth).to.equal(4)
   })
 
   it('rejects an unknown format', () => {
