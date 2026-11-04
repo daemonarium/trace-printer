@@ -137,6 +137,16 @@ export function exitCodeFor(outcome: ReplayOutcome): number {
   return 3
 }
 
+function bufferActionName(action: number): string {
+  switch (action) {
+    case 0: return 'create'
+    case 1: return 'destroy'
+    case 2: return 'borrow'
+    case 3: return 'unborrow'
+    default: return `action=${action}`
+  }
+}
+
 function directionName(dir: unknown): string | undefined {
   if (dir === undefined || dir === null) return undefined
   switch (num(dir)) {
@@ -172,6 +182,11 @@ export function frameLine(index: number, frame: DecodedFrame): string {
   }
   if (frame.typeName === 'process_error_event' && frame.header.error) {
     extra += ` error=${JSON.stringify(String(frame.header.error))}`
+  }
+  if (frame.typeName === 'process_buffer_event') {
+    const action = num(frame.header.action)
+    const actionName = bufferActionName(action)
+    extra += ` buf=${num(frame.header.buffer_id)} ${actionName} len=${num(frame.header.len)}`
   }
   return `[${index}] ${frame.class} ${frame.typeName}${sockPart}${size}${extra}`
 }

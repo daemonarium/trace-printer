@@ -11,6 +11,7 @@ import {
   exitCodeFor,
   formatReport,
   formatReportJson,
+  frameLine,
   renderContainer,
   type ReportInput,
 } from '../../src/report.js'
@@ -1913,5 +1914,18 @@ describe('parseArgs', () => {
 
   it('rejects an unknown format', () => {
     expect(() => parseArgs(['rec.waosrec', '--format', 'yaml'])).to.throw(CliUsageError)
+  })
+})
+
+describe('shared buffer frames', () => {
+  it('prints process_buffer_event with the action and length', () => {
+    const frame: DecodedFrame = {
+      typeName: 'process_buffer_event',
+      header: { buffer_id: 7, len: 4, action: 2, process: 3 },
+      payload: new Uint8Array([9, 8, 7, 6]),
+      offset: 0,
+      class: 'stimulus',
+    }
+    expect(frameLine(0, frame)).to.equal('[0] stimulus process_buffer_event in=4b buf=7 borrow len=4')
   })
 })
