@@ -40,6 +40,7 @@ const DW_AT_LINKAGE_NAME = 0x6e
 const DW_AT_VIRTUALITY = 0x4c
 const DW_AT_DECLARATION = 0x3c
 const DW_AT_DECL_LINE = 0x3b
+const DW_AT_SPECIFICATION = 0x47
 
 const DW_FORM_ADDR = 0x01
 const DW_FORM_BLOCK2 = 0x03
@@ -185,6 +186,11 @@ interface Die {
   tag: number
   attrs: Map<number, AttrValue>
   children: Die[]
+}
+
+interface NamedDie {
+  name: string
+  linkage: string
 }
 
 function readUleb(bytes: Uint8Array, offset: number): { value: number; next: number } {
@@ -478,7 +484,13 @@ function isDeclaration(die: Die): boolean {
   return (attr.num ?? 0) !== 0
 }
 
-function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubprogram | undefined): void {
+function collect(
+  die: Die,
+  info: DwarfInfo,
+  addressSize: number,
+  sub: DwarfSubprogram | undefined,
+  named: Map<number, NamedDie>
+): void {
   if (die.tag === DW_TAG_BASE) {
     info.types.set(die.offset, {
       kind: 'base',
@@ -519,8 +531,8 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
           type: ref,
           offset: memberOffset(child.attrs.get(DW_AT_DATA_MEMBER_LOCATION)),
         })
-      } else if (child.tag !== DW_TAG_SUBPROGRAM) {
-        collect(child, info, addressSize, undefined)
+      } else {
+        collect(child, info, addressSize, undefined, named)
       }
     }
     const record: DwarfStructType = {
@@ -555,10 +567,19 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
     return
   }
   if (die.tag === DW_TAG_SUBPROGRAM) {
+    let name = attrStr(die, DW_AT_NAME)
+    let linkage = attrStr(die, DW_AT_LINKAGE_NAME)
+    const spec = attrRef(die, DW_AT_SPECIFICATION)
+    if (spec !== undefined) {
+      const from = named.get(spec)
+      if (from) {
+        if (!name) name = from.name
+        if (!linkage) linkage = from.linkage
+      }
+    }
+    named.set(die.offset, { name, linkage })
     // A header declaration has no locations and must not hide the definition.
     if (isDeclaration(die)) return
-    const name = attrStr(die, DW_AT_NAME)
-    const linkage = attrStr(die, DW_AT_LINKAGE_NAME)
     const frame = parseLocation(die.attrs.get(DW_AT_FRAME_BASE)?.bytes)
     const next: DwarfSubprogram = { name, vars: [], formals: [] }
     if (frame && (frame.kind === 'local' || frame.kind === 'global')) {
@@ -571,7 +592,7 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
       info.byName?.set(name, listed)
     }
     if (linkage && linkage !== name) info.subs.set(linkage, next)
-    for (const child of die.children) collect(child, info, addressSize, next)
+    for (const child of die.children) collect(child, info, addressSize, next, named)
     return
   }
   if (die.tag === DW_TAG_FORMAL && sub) {
@@ -591,7 +612,7 @@ function collect(die: Die, info: DwarfInfo, addressSize: number, sub: DwarfSubpr
     return
   }
   if (die.tag === DW_TAG_LEXICAL || die.tag === DW_TAG_COMPILE_UNIT || die.tag === DW_TAG_NAMESPACE) {
-    for (const child of die.children) collect(child, info, addressSize, sub)
+    for (const child of die.children) collect(child, info, addressSize, sub, named)
   }
 }
 
@@ -1072,6 +1093,7 @@ export function readDwarf(wasm: Uint8Array): DwarfInfo | undefined {
   if (!infoBytes || !abbrevBytes || infoBytes.length < 11) return undefined
   const strings = customSection(wasm, '.debug_str') ?? new Uint8Array()
   const info: DwarfInfo = { types: new Map(), subs: new Map(), byName: new Map() }
+  const named = new Map<number, NamedDie>()
   const abbrevCache = new Map<number, Map<number, Abbrev>>()
   let cursor = 0
   while (cursor + 11 <= infoBytes.length) {
@@ -1094,7 +1116,7 @@ export function readDwarf(wasm: Uint8Array): DwarfInfo | undefined {
       const read = readDie(infoBytes, strings, dieAt, abbrevs, addressSize, unitStart, unitEnd)
       dieAt = read.next
       if (!read.die) break
-      collect(read.die, info, addressSize, undefined)
+      collect(read.die, info, addressSize, undefined, named)
     }
     cursor = unitEnd
   }

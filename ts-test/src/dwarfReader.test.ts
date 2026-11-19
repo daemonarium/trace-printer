@@ -113,6 +113,33 @@ describe('dwarf reader', function () {
     }
   })
 
+  it('names an out-of-line method from DW_AT_specification', async function () {
+    if (!existsSync(CLANG) || !existsSync(WASM_LD)) {
+      this.skip()
+      return
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'dwarf-spec-'))
+    try {
+      const source = join(dir, 'spec.cpp')
+      await writeFile(source, [
+        'struct Sender { int play(); };',
+        'int Sender::play() { int left = 1; int right = 2; int num = 3; return left + right + num; }',
+        'extern "C" int run() { Sender s; return s.play(); }',
+        '',
+      ].join('\n'))
+      const info = readDwarf(await compile(source, ['run']))
+      expect(info).to.be.ok
+      const plays = info!.byName?.get('play') ?? []
+      expect(plays.length).to.be.greaterThan(0)
+      const names = new Set(plays.flatMap((sub) => sub.vars.map((variable) => variable.name)))
+      expect(names.has('left'), [...names].join(',')).to.equal(true)
+      expect(names.has('right'), [...names].join(',')).to.equal(true)
+      expect(names.has('num'), [...names].join(',')).to.equal(true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('reads libc++ string and vector as 12-byte containers', async function () {
     if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(LIBCXXABI)) {
       this.skip()
