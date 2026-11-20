@@ -46,6 +46,7 @@ From the repo root, after `npm install` and a built `@daemonarium/rpc` /
 
 ```sh
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session.waosrec
+npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/package.waosrec --process 7
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --format json
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-startup
@@ -58,6 +59,8 @@ npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace -
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --trace --trace-window=40
 npx tsx daemonarium/debug/trace-printer/src/cli.ts path/to/session-dir --no-trace
 ```
+
+A version 1 file and a session directory are one recording, and the report is unchanged. A version 2 file is a list of those recordings. Several recordings print the same report for each, with a `recording i/n` line in front. `--process` keeps the one recording with that process id. Bindings stay inside each recording. The first byte of the file selects the layout.
 
 `--trace` needs a built `wasmDeterminism` binary
 (`daemonarium/kernel/wasm-determinism/build/wasmDeterminism`). It instruments

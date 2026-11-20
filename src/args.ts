@@ -33,6 +33,8 @@ export interface CliArgs {
   traceFiles: string[]
   /** Last N trace entries up to the failure, or the end of a clean run. */
   traceWindow?: number
+  /** When set, print only the recording with this process id. */
+  processId?: number
 }
 
 export class CliUsageError extends Error {
@@ -44,13 +46,16 @@ export class CliUsageError extends Error {
 
 export function usage(): string {
   return [
-    'Usage: trace-printer <recording.waosrec | session-dir> [--registry <rpc_description.bin>] [--format text|json] [--trace]',
+    'Usage: trace-printer <recording.waosrec | session-dir> [--registry <rpc_description.bin>] [--format text|json] [--process <id>] [--trace]',
     '         [--no-trace] [--trace-lines] [--trace-locals] [--trace-globals] [--trace-stores] [--trace-changed]',
     '         [--trace-expand=file:line:name[:depth]] [--trace-depth=N] [--trace-window=N]',
     '         [--trace-startup] [--trace-frame=N|N:M|N:|:M] [--trace-request=ID]',
     '         [--trace-file=name]',
     '',
     'Replays a recording and prints the event timeline.',
+    'A version 1 file and a session directory are one recording. A version 2 file is a list of those recordings.',
+    'One recording prints the report alone. Several recordings print the same report for each, with a recording i/n line in front.',
+    '--process keeps the recording with that process id. Zero matches or more than one match is an error.',
     '--trace instruments the module and prints the function/block trace.',
     '--no-trace leaves the module uninstrumented. The later of --trace and --no-trace wins.',
     '--trace-lines also traces each is_stmt source line inside a block. It requires --trace.',
@@ -99,6 +104,7 @@ export function parseArgs(argv: string[]): CliArgs {
   const traceFiles: string[] = []
   const traceSelection = emptyTraceSelection()
   let traceWindow: number | undefined
+  let processId: number | undefined
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
@@ -173,6 +179,12 @@ export function parseArgs(argv: string[]): CliArgs {
       i = windowValue.next
       continue
     }
+    const processValue = optionValue(argv, i, arg, '--process')
+    if (processValue) {
+      processId = parseProcessId(processValue.value)
+      i = processValue.next
+      continue
+    }
     if (arg === '--registry') {
       const value = argv[++i]
       if (!value) throw new CliUsageError('--registry needs a path')
@@ -224,7 +236,13 @@ export function parseArgs(argv: string[]): CliArgs {
     traceSelection,
     traceFiles,
     traceWindow,
+    processId,
   }
+}
+
+function parseProcessId(value: string): number {
+  if (!/^(0|[1-9]\d*)$/.test(value)) throw new CliUsageError('--process needs a process id')
+  return Number(value)
 }
 
 function parsePositive(value: string, name: string): number {

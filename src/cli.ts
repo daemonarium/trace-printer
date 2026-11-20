@@ -5,9 +5,10 @@ import { pathToFileURL } from 'node:url'
 import {
   buildMessageStream,
   enrichRpcMessages,
+  loadRecordingBundle,
   loadSessionDir,
   loadTypeRegistryFromBytes,
-  loadWaosrec,
+  type RecordingDump,
   containerSpan,
   frameBaseFromLogs,
   readTraceLocMap,
@@ -408,26 +409,10 @@ function attachMemory(
   })
 }
 
-export async function main(argv: string[]): Promise<number> {
-  let args
-  try {
-    args = parseArgs(argv)
-  } catch (error) {
-    if (error instanceof CliUsageError) {
-      const out = error.message === 'help' ? process.stdout : process.stderr
-      out.write(usage() + '\n')
-      return error.message === 'help' ? 0 : 1
-    }
-    throw error
-  }
-
-  const registryPath = args.registry ?? defaultRegistryPath()
-  const registry = loadTypeRegistryFromBytes(new Uint8Array(readFileSync(registryPath)))
-  const isDir = statSync(args.path).isDirectory()
-  const dump = isDir
-    ? await loadSessionDir(args.path, registry)
-    : loadWaosrec(new Uint8Array(readFileSync(args.path)), registry)
-
+async function replayDump(
+  dump: RecordingDump,
+  args: ReturnType<typeof parseArgs>
+): Promise<{ code: number; text: string }> {
   const originalCode = dump.code
   const dwarf: DwarfInfo | undefined = args.trace ? readDwarf(originalCode) : undefined
   const captureLocals = args.traceLocals || args.traceChanged || args.traceExpands.length > 0
@@ -508,7 +493,7 @@ export async function main(argv: string[]): Promise<number> {
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught)
       process.stderr.write(message + '\n')
-      return 1
+      return { code: 1, text: '' }
     }
   }
 
@@ -528,8 +513,61 @@ export async function main(argv: string[]): Promise<number> {
     traceWindow: args.traceWindow,
   }
   const text = args.format === 'json' ? formatReportJson(input) : formatReport(input)
-  process.stdout.write(text)
-  return exitCodeFor(classifyOutcome(input))
+  return { code: exitCodeFor(classifyOutcome(input)), text }
+}
+
+export async function main(argv: string[]): Promise<number> {
+  let args
+  try {
+    args = parseArgs(argv)
+  } catch (error) {
+    if (error instanceof CliUsageError) {
+      const out = error.message === 'help' ? process.stdout : process.stderr
+      out.write(usage() + '\n')
+      return error.message === 'help' ? 0 : 1
+    }
+    throw error
+  }
+
+  const registryPath = args.registry ?? defaultRegistryPath()
+  const registry = loadTypeRegistryFromBytes(new Uint8Array(readFileSync(registryPath)))
+  const isDir = statSync(args.path).isDirectory()
+  const recordings = isDir
+    ? [await loadSessionDir(args.path, registry)]
+    : loadRecordingBundle(new Uint8Array(readFileSync(args.path)), registry).recordings
+
+  let selected = recordings
+  if (args.processId !== undefined) {
+    selected = recordings.filter((dump) => dump.session.processId === args.processId)
+    if (selected.length === 0) {
+      process.stderr.write(`no recording with process ${args.processId}\n`)
+      return 1
+    }
+    if (selected.length > 1) {
+      process.stderr.write(`process ${args.processId} matches ${selected.length} recordings\n`)
+      return 1
+    }
+  }
+
+  let code = 0
+  const jsonParts: string[] = []
+  for (let i = 0; i < selected.length; i++) {
+    const dump = selected[i]!
+    if (selected.length > 1 && args.format === 'text') {
+      process.stdout.write(
+        `recording ${i + 1}/${selected.length}: ${dump.session.name} process ${dump.session.processId}\n`
+      )
+    }
+    const result = await replayDump(dump, args)
+    if (args.format === 'json' && selected.length > 1) jsonParts.push(result.text)
+    else process.stdout.write(result.text)
+    code = Math.max(code, result.code)
+  }
+  if (args.format === 'json' && selected.length > 1) {
+    const values = jsonParts.filter((part) => part.length > 0).map((part) => JSON.parse(part))
+    process.stdout.write(JSON.stringify(values, null, 2) + '\n')
+  }
+  return code
 }
 
 function invokedDirectly(): boolean {
