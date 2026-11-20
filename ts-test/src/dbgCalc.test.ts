@@ -27,6 +27,7 @@ import {
   encodeMonitorFrame,
   loadSessionDir,
   loadTypeRegistryFromBytes,
+  type StateRead,
 } from '@daemonarium/replay'
 import { readDwarf } from '../../src/dwarfReader.js'
 import { instrumentTrace, wasmDeterminismBin } from '../../src/instrument.js'
@@ -128,6 +129,49 @@ function typedBytes(registry: TypeRegistry, typeName: string, value: Record<stri
   serializeTypedJson(writer, registry, { _type: typeName, ...value })
   writer.writeRest()
   return new Uint8Array(writer.toArrayBuffer())
+}
+
+async function tapeWithExpects(code: Uint8Array, snapshot: Uint8Array, requests: Uint8Array[]): Promise<Uint8Array> {
+  const flushed: Uint8Array[] = []
+  const host = await ReplayHost.create(code, snapshot, 0, 0, (_socket, bytes) => {
+    flushed.push(bytes)
+  })
+  const dir = kernelApi.direction
+  const parts: Uint8Array[] = []
+  for (const request of requests) {
+    flushed.length = 0
+    parts.push(encodeMonitorFrame('process_copy_event', {
+      _type: 'process_copy_event',
+      process: 7,
+      socket: 0,
+      direction: dir.IN,
+      amount: request.length,
+    }, request))
+    parts.push(encodeMonitorFrame('process_data_event', {
+      _type: 'process_data_event',
+      process: 7,
+      socket: 0,
+      direction: dir.IN,
+    }))
+    try {
+      host.writeInput(0, request)
+      host.callSocketData(0)
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError || error instanceof ReplayError) break
+      throw error
+    }
+    for (const bytes of flushed) {
+      if (bytes.length === 0) continue
+      parts.push(encodeMonitorFrame('process_copy_event', {
+        _type: 'process_copy_event',
+        process: 7,
+        socket: 0,
+        direction: dir.OUT,
+        amount: bytes.length,
+      }, bytes))
+    }
+  }
+  return concat(parts)
 }
 
 function monitorInputEvents(requests: Uint8Array[]): Uint8Array {
@@ -346,4 +390,90 @@ describe('dbg_calc', function () {
     expect(names.has('right'), [...names].join(',')).to.equal(true)
     expect(names.has('num'), [...names].join(',')).to.equal(true)
   })
+
+  it('reads display and memory on a copy and leaves the tape unchanged', async () => {
+    const { code, snapshot, registry } = await loadCalc()
+    const booted = await instantiate(code)
+    const registryBytes = readRpcDescription(booted.instance, booted.memory)
+    const requests = requestsOf(registry, DEMO)
+    const events = await tapeWithExpects(code, snapshot, requests)
+    const root = await writeSession('calc-read', code, snapshot, events)
+    try {
+      await writeFile(join(root, 'registry.7.0.bin'), registryBytes)
+      const sessionRegistry = loadTypeRegistryFromBytes(new Uint8Array(await readFile(REGISTRY)))
+      const dump = await loadSessionDir(root, sessionRegistry)
+      const dataFrames = dumpFrames(await ReplayRuntime.create(dump))
+      const enterAt = dataFrames[0]! + 1
+      const divideAt = dataFrames[DEMO.findIndex((call) => call.member === 'divide')]! + 1
+
+      const early = await ReplayRuntime.create(dump)
+      const afterEnter = await early.readAnnotatedState(0, enterAt)
+      expect(afterEnter.map((row) => row.name)).to.not.include('enter')
+      expect(afterEnter.map((row) => row.name)).to.not.include('store')
+      expect(readValue(afterEnter, 'display')).to.equal(100)
+      expect(readValue(afterEnter, 'memory')).to.equal(0)
+
+      const atDivide = await early.readAnnotatedState(0, divideAt)
+      expect(readValue(atDivide, 'memory')).to.equal(0)
+
+      const live = await ReplayRuntime.create(dump)
+      await live.seek(divideAt)
+      const index = live.state.index
+      const memory = new Uint8Array(live.host.liveMemory().buffer.slice(0))
+      const pending = live.pendingOutput()
+      const matches = live.state.expectMatches
+      await live.readAnnotatedState(0, enterAt)
+      expect(live.state.index).to.equal(index)
+      expect(live.state.expectMatches).to.equal(matches)
+      expect(new Uint8Array(live.host.liveMemory().buffer.slice(0))).to.deep.equal(memory)
+      expect(queueText(live.pendingOutput())).to.equal(queueText(pending))
+
+      const clean = await runToEnd(dump)
+      const afterProbe = await ReplayRuntime.create(dump)
+      await afterProbe.readAnnotatedState(0, divideAt)
+      let probedError = ''
+      try {
+        afterProbe.run()
+      } catch (error) {
+        probedError = error instanceof Error ? error.message : String(error)
+      }
+      expect(afterProbe.state.expectMatches).to.equal(clean.matches)
+      expect(probedError).to.equal(clean.error)
+      expect(probedError).to.match(/divide by zero|RuntimeError|integer divide/i)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
+
+function dumpFrames(runtime: ReplayRuntime): number[] {
+  const indexes: number[] = []
+  runtime.frames.forEach((frame, index) => {
+    if (frame.typeName === 'process_data_event') indexes.push(index)
+  })
+  return indexes
+}
+
+function readValue(reads: StateRead[], name: string): number {
+  const found = reads.find((row) => row.name === name)
+  expect(found, reads.map((row) => `${row.name}:${row.error ?? row.value}`).join(', ')).to.be.ok
+  expect(found!.error, found!.error).to.equal(undefined)
+  return Number(found!.value)
+}
+
+function queueText(queues: Map<number, Uint8Array[]>): string {
+  return [...queues.entries()]
+    .map(([socket, chunks]) => `${socket}:${chunks.map((chunk) => chunk.length).join(',')}`)
+    .join('|')
+}
+
+async function runToEnd(dump: Awaited<ReturnType<typeof loadSessionDir>>): Promise<{ matches: number; error: string }> {
+  const runtime = await ReplayRuntime.create(dump)
+  let error = ''
+  try {
+    runtime.run()
+  } catch (caught) {
+    error = caught instanceof Error ? caught.message : String(caught)
+  }
+  return { matches: runtime.state.expectMatches, error }
+}
