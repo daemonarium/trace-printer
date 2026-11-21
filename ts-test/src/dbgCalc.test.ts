@@ -32,7 +32,8 @@ import {
 } from '@daemonarium/replay'
 import { readDwarf } from '../../src/dwarfReader.js'
 import { instrumentTrace, wasmDeterminismBin } from '../../src/instrument.js'
-import { messageTraceRows, traceLinkOptions } from '../../src/traceView.js'
+import { formatTraceValue, messageTraceRows, traceLinkOptions } from '../../src/traceView.js'
+import type { TraceVariable } from '../../src/traceView.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const STACK_ROOT = join(__dirname, '../../../../..')
@@ -546,14 +547,15 @@ describe('dbg_calc', function () {
       const shown = describeRows(subtract)
       expect(wrote, shown).to.be.ok
       expect(wrote!.text, shown).to.include('acc = acc - entered')
-      expect(wrote!.values.join(' '), shown).to.match(/\b0\b/)
+      expect(rowValues(wrote!), shown).to.match(/\b0\b/)
 
       const recalled = await messageTraceRows(runtime, recallAt, sources)
       const read = calcLine(recalled, 74)
       const recallShown = describeRows(recalled)
       expect(read, recallShown).to.be.ok
       expect(read!.text, recallShown).to.include('entered = mem')
-      expect(`${read!.text} ${read!.values.join(' ')}`, recallShown).to.match(/\b0\b/)
+      expect(`${read!.text} ${rowValues(read!)}`, recallShown).to.match(/\b0\b/)
+      expect(read!.variables.some((variable) => variable.access === 'read'), recallShown).to.equal(true)
 
       await runtime.seek(recallAt)
       const parked = runtime.state.index
@@ -587,10 +589,14 @@ function calcLine(rows: { file: string; line: number }[], line: number) {
   return rows.find((row) => row.line === line && row.file.endsWith('dbg_calc.hpp'))
 }
 
-function describeRows(rows: { file: string; line: number; text: string; values: string[] }[]): string {
+function rowValues(row: { variables: TraceVariable[] }): string {
+  return row.variables.map((variable) => `${variable.name} = ${formatTraceValue(variable.value)}`).join(', ')
+}
+
+function describeRows(rows: { file: string; line: number; text: string; variables: TraceVariable[] }[]): string {
   return rows
     .filter((row) => row.file.endsWith('dbg_calc.hpp'))
-    .map((row) => `${row.line} ${row.text} ${row.values.join(', ')}`)
+    .map((row) => `${row.line} ${row.text} ${rowValues(row)}`)
     .join('\n')
 }
 

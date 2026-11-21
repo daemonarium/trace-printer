@@ -29,6 +29,16 @@ import {
 } from './dwarfReader.js'
 import { SourceIndex, sourceCodeLine, sourceWidth } from './sourceIndex.js'
 import { isSelectedFrame, type ResolvedTraceFrames } from './traceSelection.js'
+import {
+  arrayValue,
+  formatTraceAssignment,
+  formatTraceValue,
+  scalarValue,
+  structValue,
+  type TraceLine,
+  type TraceValue,
+  type TraceVariable,
+} from './traceFormat.js'
 
 export type ReplayOutcome = 'clean' | 'replay-error' | 'stopped'
 
@@ -1018,7 +1028,11 @@ function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack
     const target = frame.previous
     const targetEarly = target ? beforeDeclaration(variable, frame.previousLine ?? 0) : true
     if (target && !targetEarly) {
-      target.vars.push(variable)
+      const carried = traceVariableFromPrint(variable, 'read')
+      target.vars.push(carried)
+      const existing = target.variables.findIndex((item) => item.name === carried.name)
+      if (existing < 0) target.variables.push(carried)
+      else if (target.variables[existing]!.access !== 'write') target.variables[existing] = carried
       continue
     }
     shown.push(variable)
@@ -1027,21 +1041,67 @@ function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack
   return shown
 }
 
-function assignment(variable: VariablePrint): string {
+function slotText(variable: VariablePrint): string {
   // Raw wasm slots keep the type. A DWARF name already says what the value is.
   if (variable.name.startsWith('local ') || variable.name.startsWith('global ')) {
-    return `${variable.name} = ${variable.type} ${variable.value}`
+    return `${variable.type} ${variable.value}`
   }
-  return `${variable.name} = ${variable.value}`
+  return variable.value
+}
+
+function traceValueFromNode(node: ValueNode): TraceValue {
+  if (node.kind === 'scalar') return scalarValue(node.text)
+  if (node.kind === 'struct') {
+    return structValue(node.fields.map((field) => ({
+      name: field.name,
+      value: traceValueFromNode(field.node),
+    })))
+  }
+  return arrayValue(node.items.map(traceValueFromNode))
+}
+
+function traceVariableFromPrint(variable: VariablePrint, access: TraceVariable['access']): TraceVariable {
+  return {
+    name: variable.name,
+    access,
+    value: variable.node ? traceValueFromNode(variable.node) : scalarValue(slotText(variable)),
+  }
+}
+
+/** Writes are stores, including a container image promoted to the end of the line. */
+function lineVariables(
+  shown: VariablePrint[],
+  all: VariablePrint[],
+  stores: TraceStorePrint[]
+): { printed: TraceVariable[]; variables: TraceVariable[] } {
+  const writeNames = new Set(stores.map(storePath))
+  const printed = shown.map((variable) => (
+    traceVariableFromPrint(variable, writeNames.has(variable.name) ? 'write' : 'read')
+  ))
+  const seen = new Set(printed.map((variable) => variable.name))
+  const variables = printed.map((variable) => ({ ...variable }))
+  for (const variable of all) {
+    const structured = variable.node ? traceValueFromNode(variable.node) : undefined
+    if (seen.has(variable.name)) {
+      if (!structured) continue
+      const row = variables.find((item) => item.name === variable.name)
+      if (!row || formatTraceValue(structured) !== formatTraceValue(row.value)) continue
+      row.value = structured
+      continue
+    }
+    variables.push(traceVariableFromPrint(variable, 'read'))
+    seen.add(variable.name)
+  }
+  return { printed, variables }
 }
 
 // A short list sits to the right of the code. A long one keeps its own lines.
 const INLINE_LIMIT = 8
 const INLINE_CHARS = 120
 
-function inlineText(vars: VariablePrint[]): string | undefined {
+function inlineText(vars: TraceVariable[]): string | undefined {
   if (vars.length === 0 || vars.length > INLINE_LIMIT) return undefined
-  const text = vars.map(assignment).join(', ')
+  const text = vars.map(formatTraceAssignment).join(', ')
   if (text.length > INLINE_CHARS) return undefined
   return text
 }
@@ -1050,18 +1110,16 @@ interface TracePiece {
   kind: 'note' | 'trace'
   text: string
   sourceText?: string
-  vars: VariablePrint[]
+  /** Variables of the existing text column. */
+  vars: TraceVariable[]
+  /** Writes plus reads. The text column uses `vars`. */
+  variables: TraceVariable[]
   functionName?: string
   file?: string
   line?: number
 }
 
-export interface TraceRow {
-  file: string
-  line: number
-  text: string
-  values: string[]
-}
+export type TraceRow = TraceLine
 
 function writePieces(lines: string[], pieces: TracePiece[]) {
   let column = 0
@@ -1079,7 +1137,7 @@ function writePieces(lines: string[], pieces: TracePiece[]) {
     if (suffix === undefined) {
       lines.push(piece.text)
       const indent = piece.text.match(/^ */)?.[0] ?? ''
-      for (const variable of piece.vars) lines.push(`${indent}  ${assignment(variable)}`)
+      for (const variable of piece.vars) lines.push(`${indent}  ${formatTraceAssignment(variable)}`)
       continue
     }
     const gap = column - piece.text.length + 2
@@ -1155,7 +1213,7 @@ function renderTrace(input: ReportInput): RenderedTrace {
           file: piece.file ?? '',
           line: piece.line ?? 0,
           text: piece.sourceText ?? '',
-          values: piece.vars.map((variable) => assignment(variable)),
+          variables: piece.variables,
         })
       }
       rows.set(frameIndex, list)
@@ -1172,27 +1230,30 @@ function renderTrace(input: ReportInput): RenderedTrace {
     variables.set(entry, vars)
     const shown = input.traceChanged ? changedFromStores(entry, vars, calls) : vars
     if (!input.traceChanged) frame.opened = true
+    const columns = lineVariables(shown, vars, entry.stores ?? [])
     const hit = sources.lookup(entry.file, entry.line)
     let piece: TracePiece
     const identity = {
       functionName: entry.functionName,
       file: entry.file,
       line: entry.line,
+      vars: columns.printed,
+      variables: columns.variables,
     }
     if (!hit) {
       run.absolute = undefined
       const text = traceLine(entry)
       texts.set(entry, text)
-      piece = { kind: 'trace', text: `${indent}${text}`, sourceText: '', vars: shown, ...identity }
+      piece = { kind: 'trace', text: `${indent}${text}`, sourceText: '', ...identity }
     } else {
       if (run.absolute !== hit.absolute) {
-        pieces.push({ kind: 'note', text: `${indent}source: ${hit.relative}`, vars: [] })
+        pieces.push({ kind: 'note', text: `${indent}source: ${hit.relative}`, vars: [], variables: [] })
         run.absolute = hit.absolute
       }
       const text = sourceCodeLine(entry.line, hit.text, width)
       texts.set(entry, text)
       // One space past `source:`, so the file note is the leftmost line.
-      piece = { kind: 'trace', text: `${indent} ${text}`, sourceText: hit.text, vars: shown, ...identity }
+      piece = { kind: 'trace', text: `${indent} ${text}`, sourceText: hit.text, ...identity }
     }
     // A later copy of this line adds nothing. Keep the earlier piece so a
     // following carry-back still lands on it.
