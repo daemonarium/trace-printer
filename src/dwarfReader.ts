@@ -4,7 +4,7 @@ import {
   type MemoryPlanSite,
   type MemoryPlanVar,
   type NestedContainerPlan,
-} from '@daemonarium/replay'
+} from '@daemonarium/replay/browser'
 
 const DW_TAG_ARRAY = 0x01
 const DW_TAG_CLASS = 0x02
@@ -990,7 +990,7 @@ function schemaOf(
     stack.delete(typeRef)
     return { offset: 0, size: type.byteSize, kind: 'struct', fields }
   }
-  return { offset: 0, size: type.byteSize, kind: 'scalar' }
+  return { offset: 0, size: typeByteSize(info, typeRef), kind: 'scalar' }
 }
 
 function elementSchema(info: DwarfInfo, typeRef: number, container: ContainerInfo, depth: number): ExpandField | undefined {
@@ -1048,7 +1048,8 @@ export function applyExpands(
         variable.loc.kind === 'fbreg' && variable.name === expand.name
       )
       if (!source || source.loc.kind !== 'fbreg') continue
-      const index = site.vars.findIndex((variable) => variable.offset === source.loc.offset)
+      const offset = source.loc.offset
+      const index = site.vars.findIndex((variable) => variable.offset === offset)
       if (index < 0) continue
       if (!cloned.has(entry.locId)) {
         plan.set(entry.locId, {
@@ -1258,15 +1259,33 @@ const findCache = new WeakMap<DwarfInfo, Map<string, DwarfSubprogram | undefined
 /**
  * Loc-map name to the DWARF subprogram. Escapes come off first. A trailing
  * `(...)` selects one DW_AT_name, and overloads need the same formal types.
+ * `Class::method` falls back to `method` when the qualified name is absent.
  * No matching overload returns nothing. The result is cached per module.
  */
+function withoutQualifier(plain: string): string | undefined {
+  const signature = trailingSignature(plain)
+  const body = signature ? signature.prefix : plain
+  const cut = body.lastIndexOf('::')
+  if (cut < 0) return undefined
+  const short = body.slice(cut + 2)
+  if (!short) return undefined
+  return signature ? `${short}(${signature.params})` : short
+}
+
+function matchName(info: DwarfInfo, plain: string): DwarfSubprogram | undefined {
+  const found = matchPlain(info, plain)
+  if (found) return found
+  const short = withoutQualifier(plain)
+  return short ? matchPlain(info, short) : undefined
+}
+
 function findSubprogramUncached(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {
   const plain = unescapeWasmName(functionName)
-  const found = matchPlain(info, plain)
+  const found = matchName(info, plain)
   if (found) return found
   const stripped = stripDedup(plain)
   if (!stripped || stripped === plain) return undefined
-  return matchPlain(info, stripped)
+  return matchName(info, stripped)
 }
 
 export function findSubprogram(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {

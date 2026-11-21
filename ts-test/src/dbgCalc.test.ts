@@ -27,10 +27,12 @@ import {
   encodeMonitorFrame,
   loadSessionDir,
   loadTypeRegistryFromBytes,
+  type ReplayOptions,
   type StateRead,
 } from '@daemonarium/replay'
 import { readDwarf } from '../../src/dwarfReader.js'
 import { instrumentTrace, wasmDeterminismBin } from '../../src/instrument.js'
+import { messageTraceRows, traceLinkOptions } from '../../src/traceView.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const STACK_ROOT = join(__dirname, '../../../../..')
@@ -131,11 +133,74 @@ function typedBytes(registry: TypeRegistry, typeName: string, value: Record<stri
   return new Uint8Array(writer.toArrayBuffer())
 }
 
-async function tapeWithExpects(code: Uint8Array, snapshot: Uint8Array, requests: Uint8Array[]): Promise<Uint8Array> {
-  const flushed: Uint8Array[] = []
-  const host = await ReplayHost.create(code, snapshot, 0, 0, (_socket, bytes) => {
-    flushed.push(bytes)
+const TRACE_IMPORTS = {
+  trace: { module: 'waos', name: 'waos_trace' },
+  local: { module: 'waos', name: 'waos_trace_local' },
+  global: { module: 'waos', name: 'waos_trace_global' },
+  store: { module: 'waos', name: 'waos_trace_store' },
+} as const
+
+async function bootTraced(code: Uint8Array): Promise<{
+  snapshot: Uint8Array
+  registry: TypeRegistry
+  registryBytes: Uint8Array
+}> {
+  const wasmModule = await WebAssembly.compile(code)
+  const memory = new WebAssembly.Memory({ initial: 10, maximum: 2048 })
+  const instance = await WebAssembly.instantiate(wasmModule, {
+    env: {
+      memory,
+      emscripten_notify_memory_growth: () => {},
+    },
+    waos: {
+      waos_socket_flush: () => {},
+      waos_socket_input_drain: () => {},
+      waos_use_mana: () => {},
+      waos_trace: () => {},
+      waos_trace_local: () => {},
+      waos_trace_global: () => {},
+      waos_trace_store: () => {},
+    },
   })
+  const init = instance.exports._initialize as (() => void) | undefined
+  if (init) init()
+  const start = instance.exports.start as (() => void) | undefined
+  if (start) start()
+  const registryBytes = readRpcDescription(instance, memory)
+  const registry = deserializeTypeRegistry(registryBytes)
+  registry.assignMethodIds()
+  return {
+    snapshot: new Uint8Array(memory.buffer).slice(),
+    registry,
+    registryBytes,
+  }
+}
+
+async function tapeWithExpects(
+  code: Uint8Array,
+  snapshot: Uint8Array,
+  requests: Uint8Array[],
+  traced = false
+): Promise<Uint8Array> {
+  const flushed: Uint8Array[] = []
+  const onFlush = (_socket: number, bytes: Uint8Array) => {
+    flushed.push(bytes)
+  }
+  const host = traced
+    ? await ReplayHost.create(
+      code,
+      snapshot,
+      0,
+      0,
+      onFlush,
+      TRACE_IMPORTS.trace,
+      TRACE_IMPORTS.local,
+      TRACE_IMPORTS.global,
+      undefined,
+      TRACE_IMPORTS.store,
+      false
+    )
+    : await ReplayHost.create(code, snapshot, 0, 0, onFlush)
   const dir = kernelApi.direction
   const parts: Uint8Array[] = []
   for (const request of requests) {
@@ -444,7 +509,90 @@ describe('dbg_calc', function () {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  it('shows the line that wrote zero and the line that read it', async function () {
+    this.timeout(300000)
+    if (!existsSync(wasmDeterminismBin())) {
+      this.skip()
+      return
+    }
+    const original = new Uint8Array(await readFile(CALC_WASM))
+    const code = instrumentTrace(original, true, true, false, true)
+    const booted = await bootTraced(code)
+    const requests = requestsOf(booted.registry, DEMO)
+    const events = await tapeWithExpects(code, booted.snapshot, requests, true)
+    const root = await writeSession('calc-trace', code, booted.snapshot, events)
+    try {
+      await writeFile(join(root, 'registry.7.0.bin'), booted.registryBytes)
+      const sessionRegistry = loadTypeRegistryFromBytes(new Uint8Array(await readFile(REGISTRY)))
+      const dump = await loadSessionDir(root, sessionRegistry)
+      const options = traceLinkOptions(dump)
+      const header = await readFile(join(STACK_ROOT, 'daemonarium/rpc/rpc-cpp/src/examples/structures/dbg_calc.hpp'), 'utf8')
+      const sources = new Map([['dbg_calc.hpp', header]])
+      const runtime = await ReplayRuntime.create(dump, options)
+      const dataFrames = dumpFrames(runtime)
+      const resultAt = dataFrames[DEMO.findIndex((call) => call.member === 'result')]! + 1
+      const recallAt = dataFrames[DEMO.findIndex((call) => call.member === 'recall')]! + 1
+
+      const subtract = await messageTraceRows(runtime, resultAt, sources)
+      expect(runtime.host.traceLog, 'live log').to.have.length(0)
+      expect(runtime.state.lastError).to.equal(undefined)
+      const index = runtime.state.index
+      const reads = await runtime.readAnnotatedState(0, resultAt)
+      expect(readValue(reads, 'display')).to.equal(0)
+      expect(runtime.host.traceLog, 'live log after read').to.have.length(0)
+      expect(runtime.state.index).to.equal(index)
+      const wrote = calcLine(subtract, 96)
+      const shown = describeRows(subtract)
+      expect(wrote, shown).to.be.ok
+      expect(wrote!.text, shown).to.include('acc = acc - entered')
+      expect(wrote!.values.join(' '), shown).to.match(/\b0\b/)
+
+      const recalled = await messageTraceRows(runtime, recallAt, sources)
+      const read = calcLine(recalled, 74)
+      const recallShown = describeRows(recalled)
+      expect(read, recallShown).to.be.ok
+      expect(read!.text, recallShown).to.include('entered = mem')
+      expect(`${read!.text} ${read!.values.join(' ')}`, recallShown).to.match(/\b0\b/)
+
+      await runtime.seek(recallAt)
+      const parked = runtime.state.index
+      const pending = queueText(runtime.pendingOutput())
+      const matches = runtime.state.expectMatches
+      await messageTraceRows(runtime, resultAt, sources)
+      expect(runtime.host.traceLog).to.have.length(0)
+      expect(runtime.state.index).to.equal(parked)
+      expect(runtime.state.expectMatches).to.equal(matches)
+      expect(queueText(runtime.pendingOutput())).to.equal(pending)
+
+      const clean = await runToEnd(dump, options)
+      const after = await ReplayRuntime.create(dump, options)
+      await messageTraceRows(after, recallAt, sources)
+      let probedError = ''
+      try {
+        after.run()
+      } catch (error) {
+        probedError = error instanceof Error ? error.message : String(error)
+      }
+      expect(after.state.expectMatches).to.equal(clean.matches)
+      expect(probedError).to.equal(clean.error)
+      expect(probedError).to.match(/divide by zero|RuntimeError|integer divide/i)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
+
+function calcLine(rows: { file: string; line: number }[], line: number) {
+  return rows.find((row) => row.line === line && row.file.endsWith('dbg_calc.hpp'))
+}
+
+function describeRows(rows: { file: string; line: number; text: string; values: string[] }[]): string {
+  return rows
+    .filter((row) => row.file.endsWith('dbg_calc.hpp'))
+    .map((row) => `${row.line} ${row.text} ${row.values.join(', ')}`)
+    .join('\n')
+}
 
 function dumpFrames(runtime: ReplayRuntime): number[] {
   const indexes: number[] = []
@@ -467,8 +615,11 @@ function queueText(queues: Map<number, Uint8Array[]>): string {
     .join('|')
 }
 
-async function runToEnd(dump: Awaited<ReturnType<typeof loadSessionDir>>): Promise<{ matches: number; error: string }> {
-  const runtime = await ReplayRuntime.create(dump)
+async function runToEnd(
+  dump: Awaited<ReturnType<typeof loadSessionDir>>,
+  options: ReplayOptions = {}
+): Promise<{ matches: number; error: string }> {
+  const runtime = await ReplayRuntime.create(dump, options)
   let error = ''
   try {
     runtime.run()

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { kernelApi } from '@daemonarium/kernel'
 import { containerImage, encodeMonitorFrame, parseMonitorFrames } from '@daemonarium/replay'
 import type { DecodedFrame, RecordingDump } from '@daemonarium/replay'
+import '../../src/sourceLines.js'
 import { parseArgs, CliUsageError } from '../../src/args.js'
 import {
   classifyOutcome,

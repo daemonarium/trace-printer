@@ -277,6 +277,17 @@ describe('dwarf reader', function () {
       expect(findSubprogram(info, 'operator new\\28std::__2::size_t\\29')).to.equal(opnew)
     })
 
+    it('matches a qualified method to the DWARF name after the last qualifier', () => {
+      const apply: DwarfSubprogram = { name: 'apply', vars: [], formals: [] }
+      const info: DwarfInfo = {
+        types: new Map(),
+        subs: new Map([['apply', apply]]),
+        byName: new Map([['apply', [apply]]]),
+      }
+      expect(findSubprogram(info, 'DbgCalc::apply\\28\\29')).to.equal(apply)
+      expect(findSubprogram(info, 'DbgCalc::apply\\28\\29_2')).to.equal(apply)
+    })
+
     it('attaches nothing when the normalized parameters still miss', () => {
       const { info } = signatureInfo()
       expect(findSubprogram(info, 'f\\28nope\\29')).to.equal(undefined)

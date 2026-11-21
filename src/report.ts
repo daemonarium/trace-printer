@@ -3,14 +3,14 @@ import {
   enrichRpcMessages,
   formatPreviewValue,
   num,
-} from '@daemonarium/replay'
+} from '@daemonarium/replay/browser'
 import type {
   ContainerNode,
   DecodedFrame,
   EnrichedStreamMessage,
   RecordingDump,
   ReplayState,
-} from '@daemonarium/replay'
+} from '@daemonarium/replay/browser'
 import {
   containerOf,
   elementNests,
@@ -27,7 +27,7 @@ import {
   type DwarfType,
   type DwarfVar,
 } from './dwarfReader.js'
-import { SourceIndex, sourceCodeLine, sourceWidth } from './sourceLines.js'
+import { SourceIndex, sourceCodeLine, sourceWidth } from './sourceIndex.js'
 import { isSelectedFrame, type ResolvedTraceFrames } from './traceSelection.js'
 
 export type ReplayOutcome = 'clean' | 'replay-error' | 'stopped'
@@ -122,6 +122,8 @@ export interface ReportInput {
   traceFiles?: string[]
   /** Last N trace entries up to the failure frame, or the last frame of a clean run. */
   traceWindow?: number
+  /** Source text for loc-map files. The CLI installs a disk loader when this is omitted. */
+  sources?: SourceIndex
 }
 
 export function classifyOutcome(input: ReportInput): ReplayOutcome {
@@ -467,10 +469,12 @@ export function renderContainer(
   if (param === undefined || elementSize <= 0) return undefined
   const depth = expand ? expand.depth : VALUE_DEPTH - 1
   const count = Math.floor(image.length / elementSize)
-  const keyed = container.keySize !== undefined && container.valueOffset !== undefined
+  const keySize = container.keySize
+  const valueOffset = container.valueOffset
+  const keyed = keySize !== undefined && valueOffset !== undefined
   const valueRef = keyed && element?.kind === 'struct' ? element.params?.[1] : undefined
   const plans = elementNests(info, typeRef, 1)
-  if (keyed && valueRef !== undefined) {
+  if (keySize !== undefined && valueOffset !== undefined && valueRef !== undefined) {
     const parts: string[] = []
     for (let index = 0; index < count; index++) {
       const slice = image.subarray(index * elementSize, (index + 1) * elementSize)
@@ -481,7 +485,7 @@ export function renderContainer(
       const key = renderNode(
         info,
         param,
-        slice.subarray(0, container.keySize),
+        slice.subarray(0, keySize),
         undefined,
         depth,
         keyNest?.image,
@@ -492,7 +496,7 @@ export function renderContainer(
       const value = renderNode(
         info,
         valueRef,
-        slice.subarray(container.valueOffset, container.valueOffset + (elementSize - container.valueOffset)),
+        slice.subarray(valueOffset, valueOffset + (elementSize - valueOffset)),
         undefined,
         depth,
         valueNest?.image,
@@ -804,7 +808,8 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry, firstTrace: bo
       }
     } else if (variable.loc.kind === 'global') {
       const size = typeByteSize(info, variable.type) || 8
-      const matches = (entry.globals ?? []).filter((global) => global.globalIndex === variable.loc.index)
+      const globalIndex = variable.loc.index
+      const matches = (entry.globals ?? []).filter((global) => global.globalIndex === globalIndex)
       const last = matches[matches.length - 1]
       if (last) push(variable, bitsToBytes(last.bits, size))
     }
@@ -958,7 +963,8 @@ function promoteContainerPosts(entry: TraceReportEntry, info: DwarfInfo | undefi
   const posts: TraceStorePrint[] = []
   for (const variable of sub.vars) {
     if (variable.loc.kind !== 'fbreg' || !containerOf(info, variable.type)) continue
-    const reads = (entry.memory ?? []).filter((read) => read.offset === variable.loc.offset)
+    const offset = variable.loc.offset
+    const reads = (entry.memory ?? []).filter((read) => read.offset === offset)
     const after = reads.filter((read) => read.post).at(-1)
     if (!after) continue
     const before = reads.filter((read) => !read.post).at(-1)
@@ -1043,10 +1049,18 @@ function inlineText(vars: VariablePrint[]): string | undefined {
 interface TracePiece {
   kind: 'note' | 'trace'
   text: string
+  sourceText?: string
   vars: VariablePrint[]
   functionName?: string
   file?: string
   line?: number
+}
+
+export interface TraceRow {
+  file: string
+  line: number
+  text: string
+  values: string[]
 }
 
 function writePieces(lines: string[], pieces: TracePiece[]) {
@@ -1104,24 +1118,48 @@ function printedTrace(input: ReportInput): TraceReportEntry[] {
 
 interface RenderedTrace {
   timeline: string[]
+  rows: Map<number, TraceRow[]>
   textFor: (entry: TraceReportEntry) => string
   variablesFor: (entry: TraceReportEntry) => VariablePrint[]
 }
 
+export function traceRowsForFrame(input: ReportInput, frameIndex: number): TraceRow[] {
+  const rendered = renderTrace({
+    ...input,
+    traceFrames: new Set([frameIndex]),
+    traceWindow: undefined,
+  })
+  return rendered.rows.get(frameIndex) ?? []
+}
+
 function renderTrace(input: ReportInput): RenderedTrace {
   const printed = printedTrace(input)
-  const sources = new SourceIndex()
+  const sources = input.sources ?? new SourceIndex()
   const width = sourceWidth(printed.flatMap((entry) => {
     return sources.lookup(entry.file, entry.line) ? [entry.line] : []
   }))
   const texts = new Map<TraceReportEntry, string>()
   const variables = new Map<TraceReportEntry, VariablePrint[]>()
   const lines: string[] = []
+  const rows = new Map<number, TraceRow[]>()
   const run = { absolute: undefined as string | undefined }
   const calls: CallStack = { frameIndex: Number.NaN, frames: [] }
   let pieces: TracePiece[] = []
 
-  const flush = () => {
+  const flush = (frameIndex?: number) => {
+    if (frameIndex !== undefined) {
+      const list: TraceRow[] = []
+      for (const piece of pieces) {
+        if (piece.kind !== 'trace') continue
+        list.push({
+          file: piece.file ?? '',
+          line: piece.line ?? 0,
+          text: piece.sourceText ?? '',
+          values: piece.vars.map((variable) => assignment(variable)),
+        })
+      }
+      rows.set(frameIndex, list)
+    }
     writePieces(lines, pieces)
     pieces = []
     for (const frame of calls.frames) frame.previous = undefined
@@ -1145,7 +1183,7 @@ function renderTrace(input: ReportInput): RenderedTrace {
       run.absolute = undefined
       const text = traceLine(entry)
       texts.set(entry, text)
-      piece = { kind: 'trace', text: `${indent}${text}`, vars: shown, ...identity }
+      piece = { kind: 'trace', text: `${indent}${text}`, sourceText: '', vars: shown, ...identity }
     } else {
       if (run.absolute !== hit.absolute) {
         pieces.push({ kind: 'note', text: `${indent}source: ${hit.relative}`, vars: [] })
@@ -1154,7 +1192,7 @@ function renderTrace(input: ReportInput): RenderedTrace {
       const text = sourceCodeLine(entry.line, hit.text, width)
       texts.set(entry, text)
       // One space past `source:`, so the file note is the leftmost line.
-      piece = { kind: 'trace', text: `${indent} ${text}`, vars: shown, ...identity }
+      piece = { kind: 'trace', text: `${indent} ${text}`, sourceText: hit.text, vars: shown, ...identity }
     }
     // A later copy of this line adds nothing. Keep the earlier piece so a
     // following carry-back still lands on it.
@@ -1187,10 +1225,11 @@ function renderTrace(input: ReportInput): RenderedTrace {
     for (const entry of printed) {
       if (entry.frameIndex === index) emit(entry, '  ')
     }
-    flush()
+    flush(index)
   })
   return {
     timeline: lines,
+    rows,
     textFor: (entry) => texts.get(entry) ?? traceLine(entry),
     variablesFor: (entry) => variables.get(entry) ?? variablePrints(entry, input.dwarf),
   }

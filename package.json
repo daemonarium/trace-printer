@@ -4,6 +4,9 @@
   "private": true,
   "description": "Print a replay timeline of a .waosrec recording",
   "type": "module",
+  "exports": {
+    "./browser": "./src/traceView.ts"
+  },
   "bin": {
     "trace-printer": "src/cli.ts"
   },

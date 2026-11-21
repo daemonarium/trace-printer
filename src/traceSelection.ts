@@ -1,4 +1,4 @@
-import { num } from '@daemonarium/replay'
+import { num } from '@daemonarium/replay/browser'
 import type { DecodedFrame } from '@daemonarium/replay'
 
 export interface FrameSpec {

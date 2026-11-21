@@ -1,50 +1,20 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
+import { installSourceLoader, type SourceText } from './sourceIndex.js'
 
-export interface SourceLine {
-  absolute: string
-  relative: string
-  text: string
-}
+export { SourceIndex, sourceCodeLine, sourceWidth } from './sourceIndex.js'
+export type { SourceLine } from './sourceIndex.js'
 
-// Reads source files named by the loc map. One report shares one index.
-export class SourceIndex {
-  private files = new Map<string, string[] | null>()
-
-  lookup(file: string, line: number): SourceLine | undefined {
-    if (!file || line <= 0) return undefined
-    const absolute = path.resolve(file)
-    let rows = this.files.get(absolute)
-    if (rows === undefined) {
-      rows = readRows(absolute)
-      this.files.set(absolute, rows)
-    }
-    if (!rows || line > rows.length) return undefined
-    const text = rows[line - 1]
-    if (text === undefined) return undefined
-    return { absolute, relative: relativePath(absolute), text }
-  }
-}
-
-export function sourceWidth(lines: readonly number[]): number {
-  const max = lines.reduce((widest, line) => Math.max(widest, line), 0)
-  return Math.max(1, String(max).length)
-}
-
-export function sourceCodeLine(line: number, text: string, width: number): string {
-  return `${String(line).padStart(width)}  ${text}`
-}
-
-function readRows(absolute: string): string[] | null {
+// Disk lookup for the CLI and its tests. The browser bundle does not import this file.
+installSourceLoader((file: string): SourceText | undefined => {
+  const absolute = path.resolve(file)
   try {
     const raw = readFileSync(absolute, 'utf8')
-    const rows = raw.split(/\r?\n/)
-    if (raw.endsWith('\n') || raw.endsWith('\r')) rows.pop()
-    return rows
+    return { absolute, relative: relativePath(absolute), text: raw }
   } catch {
-    return null
+    return undefined
   }
-}
+})
 
 function relativePath(absolute: string): string {
   const relative = path.relative(process.cwd(), absolute)
