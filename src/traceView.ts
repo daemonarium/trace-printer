@@ -7,7 +7,7 @@ import {
 } from '@daemonarium/replay/browser'
 import { memoryPlanFor, readDwarf } from './dwarfReader.js'
 import { SourceIndex } from './sourceIndex.js'
-import { traceRowsForFrame, type TraceRow } from './report.js'
+import { traceRowsByFrame, traceRowsForFrame, type TraceRow } from './report.js'
 import { attachTraceValues, joinTrace } from './traceValues.js'
 
 export type { TraceRow }
@@ -72,19 +72,21 @@ async function withLoadedSources(
   return files
 }
 
+interface TracedReplay {
+  copy: ReplayRuntime
+  entries: ReturnType<typeof joinTrace>
+  dwarf: ReturnType<typeof readDwarf>
+  target: number
+}
+
 /**
- * Replay a copy up to `atIndex` and return the changed lines of the frame
- * that just ran. The caller's runtime is left untouched.
+ * Replay a copy up to `atIndex`. A fault keeps the lines recorded so far.
+ * The caller's runtime is left untouched. Empty when the module has no loc map.
  */
-export async function messageTraceRows(
-  runtime: ReplayRuntime,
-  atIndex: number,
-  sourceFiles: ReadonlyMap<string, string> = new Map(),
-  loadSource?: TraceSourceLoader
-): Promise<TraceRow[]> {
+async function replayTraced(runtime: ReplayRuntime, atIndex: number): Promise<TracedReplay | null> {
   const code = runtime.dump.code
   const locMap = readTraceLocMap(code)
-  if (!locMap) return []
+  if (!locMap) return null
   const dwarf = readDwarf(code)
   const localMap = readTraceLocalMap(code)
   const memoryPlan = dwarf ? memoryPlanFor(dwarf, locMap.entries) : undefined
@@ -98,11 +100,6 @@ export async function messageTraceRows(
   })
   const target = Math.max(0, Math.min(Math.floor(atIndex), copy.frames.length))
   await copy.seek(target)
-  if (copy.state.lastError || copy.state.index !== target) {
-    throw new Error(copy.state.lastError?.message ?? `stopped at frame ${copy.state.index}`)
-  }
-  const frameIndex = target - 1
-  if (frameIndex < 0) return []
   const entries = joinTrace(copy.host.traceLog, locMap)
   attachTraceValues(
     entries,
@@ -116,14 +113,53 @@ export async function messageTraceRows(
     dwarf,
     memoryPlan
   )
-  const files = await withLoadedSources(entries, sourceFiles, loadSource)
-  return traceRowsForFrame({
-    dump: copy.dump,
-    frames: copy.frames,
-    state: copy.state,
-    trace: entries,
-    dwarf,
+  return { copy, entries, dwarf, target }
+}
+
+function tracedReport(replay: TracedReplay, files: Map<string, string>) {
+  return {
+    dump: replay.copy.dump,
+    frames: replay.copy.frames,
+    state: replay.copy.state,
+    trace: replay.entries,
+    dwarf: replay.dwarf,
     traceChanged: true,
     sources: new SourceIndex(files),
-  }, frameIndex)
+  }
+}
+
+/**
+ * Replay a copy up to `atIndex` and return the changed lines of the frame
+ * that just ran. The caller's runtime is left untouched.
+ */
+export async function messageTraceRows(
+  runtime: ReplayRuntime,
+  atIndex: number,
+  sourceFiles: ReadonlyMap<string, string> = new Map(),
+  loadSource?: TraceSourceLoader
+): Promise<TraceRow[]> {
+  const replay = await replayTraced(runtime, atIndex)
+  if (!replay) return []
+  if (replay.copy.state.lastError || replay.copy.state.index !== replay.target) {
+    throw new Error(replay.copy.state.lastError?.message ?? `stopped at frame ${replay.copy.state.index}`)
+  }
+  const frameIndex = replay.target - 1
+  if (frameIndex < 0) return []
+  const files = await withLoadedSources(replay.entries, sourceFiles, loadSource)
+  return traceRowsForFrame(tracedReport(replay, files), frameIndex)
+}
+
+/**
+ * Replay a copy through the recording and return the changed lines of every frame.
+ * A fault keeps the frames that ran. The caller's runtime is left untouched.
+ */
+export async function recordingTraceRows(
+  runtime: ReplayRuntime,
+  sourceFiles: ReadonlyMap<string, string> = new Map(),
+  loadSource?: TraceSourceLoader
+): Promise<TraceRow[][]> {
+  const replay = await replayTraced(runtime, Number.POSITIVE_INFINITY)
+  if (!replay) return []
+  const files = await withLoadedSources(replay.entries, sourceFiles, loadSource)
+  return traceRowsByFrame(tracedReport(replay, files))
 }

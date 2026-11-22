@@ -1190,6 +1190,20 @@ export function traceRowsForFrame(input: ReportInput, frameIndex: number): Trace
   return rendered.rows.get(frameIndex) ?? []
 }
 
+/** One row list per frame, from a single pass over the trace. */
+export function traceRowsByFrame(input: ReportInput): TraceRow[][] {
+  const rendered = renderTrace({
+    ...input,
+    traceFrames: undefined,
+    traceWindow: undefined,
+  })
+  const rows: TraceRow[][] = input.frames.map(() => [])
+  for (const [frame, list] of rendered.rows) {
+    if (frame >= 0 && frame < rows.length) rows[frame] = list
+  }
+  return rows
+}
+
 function renderTrace(input: ReportInput): RenderedTrace {
   const printed = printedTrace(input)
   const sources = input.sources ?? new SourceIndex()
