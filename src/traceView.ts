@@ -12,7 +12,9 @@ import { attachTraceValues, joinTrace } from './traceValues.js'
 
 export type { TraceRow }
 export type { TraceAccess, TraceField, TraceLine, TraceValue, TraceValueKind, TraceVariable } from './traceFormat.js'
-export { formatTraceAssignment, formatTraceValue } from './traceFormat.js'
+export { formatTraceAssignment, formatTraceValue, scalarValue } from './traceFormat.js'
+export type { AnnotatedRead, DerivedRecording, StateField, StateSample } from './derivedView.js'
+export { rpcValueToTraceValue, splitStateSamples, stateFieldFromRead, stateSamplesFromReads } from './derivedView.js'
 
 const TRACE = { module: 'waos', name: 'waos_trace' }
 const TRACE_LOCAL = { module: 'waos', name: 'waos_trace_local' }
