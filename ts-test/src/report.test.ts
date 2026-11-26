@@ -14,8 +14,10 @@ import {
   formatReportJson,
   frameLine,
   renderContainer,
+  traceRowsForFrame,
   type ReportInput,
 } from '../../src/report.js'
+import { SourceIndex } from '../../src/sourceIndex.js'
 import { resolveTraceFrames } from '../../src/traceSelection.js'
 import { sampleRpcReport } from './rpcSample.js'
 
@@ -1052,6 +1054,89 @@ describe('formatReport', () => {
     const traces = timeline.split('\n').filter((line) => line.includes('fn=hold'))
     expect(traces[0]).to.include('n = 7')
     expect(traces[1] ?? '').to.not.include('n = 7')
+  })
+
+  it('shows a row variable only when that line reads or writes it', () => {
+    const intType = 1
+    const i32 = (value: number) => {
+      const bytes = new Uint8Array(4)
+      new DataView(bytes.buffer).setInt32(0, value, true)
+      return bytes
+    }
+    const hold = {
+      name: 'hold',
+      vars: [
+        { name: 'n', type: intType, loc: { kind: 'fbreg' as const, offset: 0 }, declLine: 10 },
+        { name: 'spare', type: intType, loc: { kind: 'fbreg' as const, offset: 4 }, declLine: 10 },
+      ],
+      formals: [],
+    }
+    const dwarf = {
+      types: new Map([[intType, { kind: 'base', name: 'int', encoding: 5, byteSize: 4 }]]),
+      subs: new Map([['hold', hold]]),
+    }
+    const step = (
+      locId: number,
+      line: number,
+      n: number,
+      spare: number,
+      stores?: { name: string, fieldPath: string[], value: string }[]
+    ) => ({
+      frameIndex: 0,
+      locId,
+      functionName: 'hold',
+      blockName: '',
+      instructionOffset: locId,
+      file: 'hold.c',
+      line,
+      column: 0,
+      manaUsed: 0,
+      memory: [
+        { offset: 0, bytes: i32(n) },
+        { offset: 4, bytes: i32(spare) },
+      ],
+      stores,
+    })
+    const report = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      traceChanged: true,
+      trace: [
+        step(1, 10, 1, 5),
+        step(2, 11, 7, 5, [{ name: 'n', fieldPath: [], value: '7' }]),
+      ],
+    })
+    const rows = traceRowsForFrame(report, 0)
+    const names = (line: number) => rows
+      .filter((row) => row.line === line)
+      .flatMap((row) => row.variables.map((variable) => `${variable.access}:${variable.name}`))
+    expect(names(10).sort()).to.deep.equal(['read:n', 'read:spare'])
+    expect(names(11)).to.deep.equal(['write:n'])
+
+    const lines = Array.from({ length: 12 }, () => '')
+    lines[9] = 'int n = 1;'
+    lines[10] = 'n = 7;'
+    lines[11] = 'use(n);'
+    const sourced = input({
+      frames: [frame('process_data_event', 'stimulus')],
+      state: { index: 1, expectMatches: 0, stopped: true },
+      dwarf: dwarf as ReportInput['dwarf'],
+      traceChanged: true,
+      sources: new SourceIndex(new Map([['hold.c', lines.join('\n')]])),
+      trace: [
+        step(1, 10, 1, 5),
+        step(2, 11, 7, 5, [{ name: 'n', fieldPath: [], value: '7' }]),
+        step(3, 12, 7, 5),
+      ],
+    })
+    const sourcedRows = traceRowsForFrame(sourced, 0)
+    const sourcedNames = (line: number) => sourcedRows
+      .filter((row) => row.line === line)
+      .flatMap((row) => row.variables.map((variable) => `${variable.access}:${variable.name}`))
+    expect(sourcedNames(10)).to.deep.equal(['read:n'])
+    expect(sourcedNames(11)).to.deep.equal(['write:n'])
+    expect(sourcedNames(12)).to.deep.equal(['read:n'])
   })
 
   it('drops an empty repeat of the same source line in one call', () => {

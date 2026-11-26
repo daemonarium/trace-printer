@@ -18,6 +18,7 @@ import {
   resolveField,
   typeByteSize,
   type DwarfInfo,
+  type DwarfVar,
 } from './dwarfReader.js'
 import {
   renderContainer,
@@ -208,6 +209,49 @@ function oneByteBasePointer(info: DwarfInfo, typeRef: number): boolean {
   return false
 }
 
+function loggedValueAddress(
+  memoryLog: TraceMemoryEvent[],
+  frameIndex: number,
+  locIds: Set<number>,
+  offset: number,
+  seq: number,
+  indirect = 0,
+  baseLocal?: number
+): number | undefined {
+  let addr: number | undefined
+  for (const event of memoryLog) {
+    if (event.seq > seq) break
+    if (event.post || event.addr === undefined) continue
+    if (event.frameIndex !== frameIndex || event.offset !== offset || (event.indirect ?? 0) !== indirect) continue
+    if ((event.baseLocal ?? -1) !== (baseLocal ?? -1) || !locIds.has(event.locId)) continue
+    addr = event.addr
+  }
+  return addr
+}
+
+/** Byte address of a variable's value. A plain frame slot uses the frame base. */
+function objectOrigin(
+  variable: DwarfVar,
+  base: number | undefined,
+  memoryLog: TraceMemoryEvent[],
+  frameIndex: number,
+  locIds: Set<number>,
+  seq: number
+): number | undefined {
+  const loc = variable.loc
+  if (loc.kind === 'fbreg' && loc.indirect === undefined) {
+    if (base === undefined) return undefined
+    return base + loc.offset
+  }
+  if (loc.kind === 'fbreg') {
+    return loggedValueAddress(memoryLog, frameIndex, locIds, loc.offset, seq, loc.indirect ?? 0)
+  }
+  if (loc.kind === 'local' && loc.indirect !== undefined) {
+    return loggedValueAddress(memoryLog, frameIndex, locIds, loc.indirect, seq, 0, loc.index)
+  }
+  return undefined
+}
+
 function describeStore(
   entry: TraceReportEntry,
   store: TraceStoreEvent,
@@ -221,14 +265,14 @@ function describeStore(
   const site = memoryPlan.get(store.locId)
   if (!sub || !site) return undefined
   const base = frameBaseFromLogs(site, store.seq, store.frameIndex, localLog, globalLog)
-  if (base === undefined) return undefined
   const locIds = new Set(site.locIds)
   for (const variable of sub.vars) {
-    if (variable.loc.kind !== 'fbreg') continue
+    if (variable.name === '__coro_frame' || variable.name === '__promise') continue
+    const start = objectOrigin(variable, base, memoryLog, store.frameIndex, locIds, store.seq)
+    if (start === undefined) continue
     const byteSize = typeByteSize(dwarf, variable.type)
-    const start = base + variable.loc.offset
     const container = containerOf(dwarf, variable.type)
-    if (container && store.image) {
+    if (container && store.image && variable.loc.kind === 'fbreg') {
       const inObject = byteSize > 0 && store.addr >= start && store.addr < start + byteSize
       const object = slotBytes(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq, variable.loc.indirect ?? 0)
       const span = object ? containerSpan(object, container.layout, container.elementSize) : undefined
@@ -243,7 +287,7 @@ function describeStore(
     let slot = true
     if (byteSize > 0 && store.addr >= start && store.addr < start + byteSize) {
       fieldOffset = store.addr - start
-    } else if (pointerFollowBytes(dwarf, variable.type) > 0) {
+    } else if (variable.loc.kind === 'fbreg' && pointerFollowBytes(dwarf, variable.type) > 0) {
       slot = false
       const pointee = pointerAddress(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq, variable.loc.indirect ?? 0)
       const follow = pointerFollowBytes(dwarf, variable.type)

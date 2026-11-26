@@ -1027,7 +1027,19 @@ function beforeDeclaration(variable: VariablePrint, line: number): boolean {
   return variable.declLine !== undefined && line > 0 && line < variable.declLine
 }
 
-function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack: CallStack): VariablePrint[] {
+/** A source line names this variable. `n` does not match `num`. */
+function mentionsIdentifier(source: string, name: string): boolean {
+  const ident = name.split('.')[0] ?? name
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident)) return false
+  return new RegExp(`(^|[^A-Za-z0-9_])${ident}([^A-Za-z0-9_]|$)`).test(source)
+}
+
+function changedFromStores(
+  entry: TraceReportEntry,
+  vars: VariablePrint[],
+  stack: CallStack,
+  sourceText?: string
+): VariablePrint[] {
   const frame = activeCall(stack, entry)
   const writes = storePrints(entry)
   const written = new Set((entry.stores ?? []).map((store) => store.name))
@@ -1042,6 +1054,8 @@ function changedFromStores(entry: TraceReportEntry, vars: VariablePrint[], stack
     // The slot is not live yet. Remember the bytes so a later change can move.
     if (beforeDeclaration(variable, entry.line)) continue
     if (previous === undefined) {
+      // The first sample is not a read of this line unless the line names it.
+      if (sourceText !== undefined && !mentionsIdentifier(sourceText, variable.name)) continue
       shown.push(variable)
       continue
     }
@@ -1134,6 +1148,8 @@ interface TracePiece {
   vars: TraceVariable[]
   /** Writes plus reads. The text column uses `vars`. */
   variables: TraceVariable[]
+  /** Names the source line reads without a value change. The text column skips them. */
+  sourceReads?: string[]
   functionName?: string
   file?: string
   line?: number
@@ -1243,11 +1259,15 @@ function renderTrace(input: ReportInput): RenderedTrace {
       const list: TraceRow[] = []
       for (const piece of pieces) {
         if (piece.kind !== 'trace') continue
+        // `variables` also keeps the untouched live set so a value can be
+        // upgraded to a struct. The row shows the line's reads and writes.
+        const shown = new Set(piece.vars.map((variable) => variable.name))
+        for (const name of piece.sourceReads ?? []) shown.add(name)
         list.push({
           file: piece.file ?? '',
           line: piece.line ?? 0,
           text: piece.sourceText ?? '',
-          variables: piece.variables,
+          variables: piece.variables.filter((variable) => shown.has(variable.name)),
         })
       }
       rows.set(frameIndex, list)
@@ -1262,10 +1282,21 @@ function renderTrace(input: ReportInput): RenderedTrace {
     const frame = activeCall(calls, entry)
     const vars = variablePrints(entry, input.dwarf, !frame.opened)
     variables.set(entry, vars)
-    const shown = input.traceChanged ? changedFromStores(entry, vars, calls) : vars
+    const hit = sources.lookup(entry.file, entry.line)
+    const shown = input.traceChanged ? changedFromStores(entry, vars, calls, hit?.text) : vars
     if (!input.traceChanged) frame.opened = true
     const columns = lineVariables(shown, vars, entry.stores ?? [])
-    const hit = sources.lookup(entry.file, entry.line)
+    const sourceReads: string[] = []
+    if (input.traceChanged && hit?.text) {
+      const printedNames = new Set(shown.map((item) => item.name))
+      const storedNames = new Set((entry.stores ?? []).map((store) => store.name))
+      for (const variable of vars) {
+        if (printedNames.has(variable.name) || storedNames.has(variable.name)) continue
+        if (beforeDeclaration(variable, entry.line)) continue
+        if (!mentionsIdentifier(hit.text, variable.name)) continue
+        sourceReads.push(variable.name)
+      }
+    }
     let piece: TracePiece
     const identity = {
       functionName: entry.functionName,
@@ -1273,6 +1304,7 @@ function renderTrace(input: ReportInput): RenderedTrace {
       line: entry.line,
       vars: columns.printed,
       variables: columns.variables,
+      sourceReads,
     }
     if (!hit) {
       run.absolute = undefined
