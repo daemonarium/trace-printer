@@ -67,6 +67,7 @@ const DW_FORM_EXPRLOC = 0x18
 const DW_FORM_FLAG_PRESENT = 0x19
 const DW_FORM_IMPLICIT_CONST = 0x21
 
+const DW_OP_DEREF = 0x06
 const DW_OP_FBREG = 0x91
 const DW_OP_WASM_LOCATION = 0xed
 const DW_OP_STACK_VALUE = 0x9f
@@ -128,9 +129,9 @@ export interface DwarfTypedefType {
 export type DwarfType = DwarfBaseType | DwarfPointerType | DwarfStructType | DwarfArrayType | DwarfTypedefType
 
 export type WasmLocation =
-  | { kind: 'local'; index: number }
+  | { kind: 'local'; index: number; /** Byte addend. The value lives at this local's address plus the addend. */ indirect?: number }
   | { kind: 'global'; index: number }
-  | { kind: 'fbreg'; offset: number }
+  | { kind: 'fbreg'; offset: number; /** Byte addend after dereferencing the frame slot. */ indirect?: number }
 
 export interface DwarfVar {
   name: string
@@ -148,6 +149,8 @@ export interface DwarfFormal {
 
 export interface DwarfSubprogram {
   name: string
+  /** DW_AT_linkage_name. Coroutine clones end in `.resume`, `.destroy`, or `.cleanup`. */
+  linkage?: string
   frameBase?: { kind: 'local' | 'global'; index: number }
   vars: DwarfVar[]
   /** Formal parameters in DIE order, including ones with no location. */
@@ -426,6 +429,7 @@ function parseLocation(bytes: Uint8Array | undefined): WasmLocation | undefined 
   if (!bytes || bytes.length === 0) return undefined
   let cursor = 0
   let found: WasmLocation | undefined
+  let deref = false
   while (cursor < bytes.length) {
     const op = bytes[cursor]!
     cursor += 1
@@ -433,6 +437,7 @@ function parseLocation(bytes: Uint8Array | undefined): WasmLocation | undefined 
       const offset = readSleb(bytes, cursor)
       found = { kind: 'fbreg', offset: offset.value }
       cursor = offset.next
+      deref = false
     } else if (op === DW_OP_WASM_LOCATION) {
       if (cursor >= bytes.length) break
       const kind = bytes[cursor]!
@@ -441,21 +446,65 @@ function parseLocation(bytes: Uint8Array | undefined): WasmLocation | undefined 
       cursor = index.next
       if (kind === 0) found = { kind: 'local', index: index.value }
       else if (kind === 1) found = { kind: 'global', index: index.value }
+      deref = false
     } else if (op === DW_OP_STACK_VALUE) {
       continue
+    } else if (op === DW_OP_DEREF) {
+      if (found?.kind !== 'fbreg') break
+      found = { kind: 'fbreg', offset: found.offset, indirect: 0 }
+      deref = true
     } else if (op === DW_OP_PLUS_UCONST || op === DW_OP_CONSTU) {
       const value = readUleb(bytes, cursor)
-      found = { kind: 'fbreg', offset: value.value }
       cursor = value.next
+      if (deref && found?.kind === 'fbreg') {
+        found = { kind: 'fbreg', offset: found.offset, indirect: value.value }
+      } else if (!deref && found?.kind === 'local') {
+        found = { kind: 'local', index: found.index, indirect: value.value }
+      } else if (!found) {
+        found = { kind: 'fbreg', offset: value.value }
+      }
+      deref = false
     } else if (op === DW_OP_CONSTS) {
       const value = readSleb(bytes, cursor)
-      found = { kind: 'fbreg', offset: value.value }
       cursor = value.next
+      if (!found) found = { kind: 'fbreg', offset: value.value }
+      deref = false
     } else {
       break
     }
   }
   return found
+}
+
+/** First expression of a DWARF 4 `.debug_loc` list. Later ranges repeat it at `-O0`. */
+function firstLocExpr(section: Uint8Array, offset: number, addressSize: number): Uint8Array | undefined {
+  if (addressSize !== 4 && addressSize !== 2) return undefined
+  const max = addressSize === 4 ? 0xffffffff : 0xffff
+  let cursor = offset
+  while (cursor + addressSize * 2 <= section.length) {
+    const start = addressSize === 4 ? readU32(section, cursor) : readU16(section, cursor)
+    const end = addressSize === 4
+      ? readU32(section, cursor + addressSize)
+      : readU16(section, cursor + addressSize)
+    cursor += addressSize * 2
+    if (start === 0 && end === 0) return undefined
+    // A base-address entry has no expression. The following entry does.
+    if (start === max) continue
+    if (cursor + 2 > section.length) return undefined
+    const length = readU16(section, cursor)
+    cursor += 2
+    if (length <= 0 || cursor + length > section.length) return undefined
+    return section.subarray(cursor, cursor + length)
+  }
+  return undefined
+}
+
+function locationOf(die: Die, addressSize: number, locBytes: Uint8Array | undefined): WasmLocation | undefined {
+  const attr = die.attrs.get(DW_AT_LOCATION)
+  if (!attr) return undefined
+  if (attr.bytes && attr.bytes.length > 0) return parseLocation(attr.bytes)
+  if (attr.num !== undefined && locBytes) return parseLocation(firstLocExpr(locBytes, attr.num, addressSize))
+  return undefined
 }
 
 function memberOffset(attr: AttrValue | undefined): number {
@@ -489,7 +538,8 @@ function collect(
   info: DwarfInfo,
   addressSize: number,
   sub: DwarfSubprogram | undefined,
-  named: Map<number, NamedDie>
+  named: Map<number, NamedDie>,
+  locBytes: Uint8Array | undefined
 ): void {
   if (die.tag === DW_TAG_BASE) {
     info.types.set(die.offset, {
@@ -532,7 +582,7 @@ function collect(
           offset: memberOffset(child.attrs.get(DW_AT_DATA_MEMBER_LOCATION)),
         })
       } else {
-        collect(child, info, addressSize, undefined, named)
+        collect(child, info, addressSize, undefined, named, locBytes)
       }
     }
     const record: DwarfStructType = {
@@ -582,6 +632,7 @@ function collect(
     if (isDeclaration(die)) return
     const frame = parseLocation(die.attrs.get(DW_AT_FRAME_BASE)?.bytes)
     const next: DwarfSubprogram = { name, vars: [], formals: [] }
+    if (linkage) next.linkage = linkage
     if (frame && (frame.kind === 'local' || frame.kind === 'global')) {
       next.frameBase = { kind: frame.kind, index: frame.index }
     }
@@ -592,7 +643,7 @@ function collect(
       info.byName?.set(name, listed)
     }
     if (linkage && linkage !== name) info.subs.set(linkage, next)
-    for (const child of die.children) collect(child, info, addressSize, next, named)
+    for (const child of die.children) collect(child, info, addressSize, next, named, locBytes)
     return
   }
   if (die.tag === DW_TAG_FORMAL && sub) {
@@ -600,7 +651,7 @@ function collect(
     sub.formals.push({ type: attrRef(die, DW_AT_TYPE) ?? 0 })
   }
   if ((die.tag === DW_TAG_FORMAL || die.tag === DW_TAG_VARIABLE) && sub) {
-    const loc = parseLocation(die.attrs.get(DW_AT_LOCATION)?.bytes)
+    const loc = locationOf(die, addressSize, locBytes)
     const name = attrStr(die, DW_AT_NAME)
     if (loc && name) {
       const variable: DwarfVar = { name, type: attrRef(die, DW_AT_TYPE) ?? 0, loc }
@@ -612,7 +663,7 @@ function collect(
     return
   }
   if (die.tag === DW_TAG_LEXICAL || die.tag === DW_TAG_COMPILE_UNIT || die.tag === DW_TAG_NAMESPACE) {
-    for (const child of die.children) collect(child, info, addressSize, sub, named)
+    for (const child of die.children) collect(child, info, addressSize, sub, named, locBytes)
   }
 }
 
@@ -1049,7 +1100,10 @@ export function applyExpands(
       )
       if (!source || source.loc.kind !== 'fbreg') continue
       const offset = source.loc.offset
-      const index = site.vars.findIndex((variable) => variable.offset === offset)
+      const indirect = source.loc.indirect ?? 0
+      const index = site.vars.findIndex((variable) =>
+        variable.baseLocal === undefined && variable.offset === offset && (variable.indirect ?? 0) === indirect
+      )
       if (index < 0) continue
       if (!cloned.has(entry.locId)) {
         plan.set(entry.locId, {
@@ -1093,6 +1147,7 @@ export function readDwarf(wasm: Uint8Array): DwarfInfo | undefined {
   const abbrevBytes = customSection(wasm, '.debug_abbrev')
   if (!infoBytes || !abbrevBytes || infoBytes.length < 11) return undefined
   const strings = customSection(wasm, '.debug_str') ?? new Uint8Array()
+  const locBytes = customSection(wasm, '.debug_loc')
   const info: DwarfInfo = { types: new Map(), subs: new Map(), byName: new Map() }
   const named = new Map<number, NamedDie>()
   const abbrevCache = new Map<number, Map<number, Abbrev>>()
@@ -1117,7 +1172,7 @@ export function readDwarf(wasm: Uint8Array): DwarfInfo | undefined {
       const read = readDie(infoBytes, strings, dieAt, abbrevs, addressSize, unitStart, unitEnd)
       dieAt = read.next
       if (!read.die) break
-      collect(read.die, info, addressSize, undefined, named)
+      collect(read.die, info, addressSize, undefined, named, locBytes)
     }
     cursor = unitEnd
   }
@@ -1238,7 +1293,13 @@ function formalText(info: DwarfInfo, sub: DwarfSubprogram): string {
   return normalizeParams((sub.formals ?? []).map((formal) => typeSpell(info, formal.type)).join(', '))
 }
 
-function matchPlain(info: DwarfInfo, plain: string): DwarfSubprogram | undefined {
+function cloneRole(linkage: string | undefined): string | undefined {
+  if (!linkage) return undefined
+  const match = /\.(resume|destroy|cleanup)$/.exec(linkage)
+  return match?.[1]
+}
+
+function matchPlain(info: DwarfInfo, plain: string, role?: string): DwarfSubprogram | undefined {
   const signature = trailingSignature(plain)
   if (signature) {
     let list = subsNamed(info, signature.prefix)
@@ -1246,10 +1307,20 @@ function matchPlain(info: DwarfInfo, plain: string): DwarfSubprogram | undefined
       const angle = signature.prefix.lastIndexOf('<')
       if (angle > 0) list = subsNamed(info, signature.prefix.slice(0, angle))
     }
-    if (list.length === 1) return list[0]
     if (list.length === 0) return undefined
+    if (role) {
+      const byRole = list.filter((sub) => cloneRole(sub.linkage) === role)
+      if (byRole.length === 1) return byRole[0]
+    }
+    if (list.length === 1) return list[0]
     const matched = list.filter((sub) => sameParams(formalText(info, sub), signature.params))
-    return matched.length === 1 ? matched[0] : undefined
+    if (matched.length === 1) return matched[0]
+    // Coroutine clones share the name. The unsuffixed loc-map entry is the original function.
+    if (!role) {
+      const plainOnes = list.filter((sub) => !cloneRole(sub.linkage))
+      if (plainOnes.length === 1) return plainOnes[0]
+    }
+    return undefined
   }
   return info.subs.get(plain)
 }
@@ -1260,6 +1331,7 @@ const findCache = new WeakMap<DwarfInfo, Map<string, DwarfSubprogram | undefined
  * Loc-map name to the DWARF subprogram. Escapes come off first. A trailing
  * `(...)` selects one DW_AT_name, and overloads need the same formal types.
  * `Class::method` falls back to `method` when the qualified name is absent.
+ * `name (resume|destroy|cleanup)` and an await-suspend label select the clone.
  * No matching overload returns nothing. The result is cached per module.
  */
 function withoutQualifier(plain: string): string | undefined {
@@ -1272,20 +1344,32 @@ function withoutQualifier(plain: string): string | undefined {
   return signature ? `${short}(${signature.params})` : short
 }
 
-function matchName(info: DwarfInfo, plain: string): DwarfSubprogram | undefined {
-  const found = matchPlain(info, plain)
+function matchName(info: DwarfInfo, plain: string, role?: string): DwarfSubprogram | undefined {
+  const found = matchPlain(info, plain, role)
   if (found) return found
   const short = withoutQualifier(plain)
-  return short ? matchPlain(info, short) : undefined
+  return short ? matchPlain(info, short, role) : undefined
+}
+
+/** `play() (resume)` and `.L_mangled.__await_suspend_wrapper__*` name the same function. */
+function coroutineParts(plain: string): { base: string; role?: string } {
+  const marked = /^(.*) \((resume|destroy|cleanup)\)$/.exec(plain)
+  if (marked?.[1] && marked[2]) return { base: marked[1], role: marked[2] }
+  let base = plain
+  if (base.startsWith('.L')) base = base.slice(2)
+  const wrapper = base.indexOf('.__await_suspend_wrapper__')
+  if (wrapper >= 0) base = base.slice(0, wrapper)
+  return { base }
 }
 
 function findSubprogramUncached(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {
   const plain = unescapeWasmName(functionName)
-  const found = matchName(info, plain)
+  const parts = coroutineParts(plain)
+  const found = matchName(info, parts.base, parts.role)
   if (found) return found
-  const stripped = stripDedup(plain)
-  if (!stripped || stripped === plain) return undefined
-  return matchName(info, stripped)
+  const stripped = stripDedup(parts.base)
+  if (!stripped || stripped === parts.base) return undefined
+  return matchName(info, stripped, parts.role)
 }
 
 export function findSubprogram(info: DwarfInfo, functionName: string): DwarfSubprogram | undefined {
@@ -1459,7 +1543,7 @@ function variableExpand(info: DwarfInfo, typeRef: number, byteSize: number, dept
 }
 
 /**
- * One memory-read plan per locId whose function has fbreg variables.
+ * One memory-read plan per locId whose function has frame or indirect locals.
  * Every locId of that function shares the same frame base and variable list.
  */
 export function memoryPlanFor(
@@ -1477,18 +1561,19 @@ export function memoryPlanFor(
   const plan = new Map<number, MemoryPlanSite>()
   for (const [name, ids] of locIds) {
     const sub = findSubprogram(info, name)
-    if (!sub?.frameBase) continue
+    if (!sub) continue
     const vars: MemoryPlanVar[] = []
     for (const variable of sub.vars) {
-      if (variable.loc.kind !== 'fbreg') continue
+      // The coroutine frame object is the pointer the user locals hang off.
+      if (variable.name === '__coro_frame' || variable.name === '__promise') continue
       const byteSize = typeByteSize(info, variable.type)
       if (byteSize <= 0) continue
       const follow = pointerFollowBytes(info, variable.type)
       const container = containerOf(info, variable.type)
       const nests = elementNests(info, variable.type, depth)
       const expand = variableExpand(info, variable.type, byteSize, depth)
-      vars.push({
-        offset: variable.loc.offset,
+      const planned: MemoryPlanVar = {
+        offset: 0,
         byteSize,
         followBytes: follow > 0 ? follow : undefined,
         layout: container?.layout,
@@ -1496,12 +1581,23 @@ export function memoryPlanFor(
         nests: nests.length > 0 ? nests : undefined,
         expand,
         expandDepth: expand ? depth : undefined,
-      })
+      }
+      if (variable.loc.kind === 'fbreg') {
+        planned.offset = variable.loc.offset
+        if (variable.loc.indirect !== undefined) planned.indirect = variable.loc.indirect
+        vars.push(planned)
+      } else if (variable.loc.kind === 'local' && variable.loc.indirect !== undefined) {
+        planned.offset = variable.loc.indirect
+        planned.baseLocal = variable.loc.index
+        vars.push(planned)
+      }
     }
     if (vars.length === 0) continue
+    const needsFrame = vars.some((variable) => variable.baseLocal === undefined)
+    if (needsFrame && !sub.frameBase) continue
     const site: MemoryPlanSite = { locIds: ids, vars }
-    if (sub.frameBase.kind === 'local') site.frameBaseLocal = sub.frameBase.index
-    else site.frameBaseGlobal = sub.frameBase.index
+    if (sub.frameBase?.kind === 'local') site.frameBaseLocal = sub.frameBase.index
+    else if (sub.frameBase?.kind === 'global') site.frameBaseGlobal = sub.frameBase.index
     for (const locId of ids) plan.set(locId, site)
   }
   return plan

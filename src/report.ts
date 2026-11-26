@@ -80,6 +80,10 @@ export interface TraceGlobalPrint {
 
 export interface TraceMemoryPrint {
   offset: number
+  /** Addend used when the slot is a pointer to the value. */
+  indirect?: number
+  /** Wasm local used as this read's base. Absent when the site frame base was used. */
+  baseLocal?: number
   bytes: Uint8Array
   follow?: Uint8Array
   image?: Uint8Array
@@ -773,6 +777,18 @@ function parameterLocal(entry: TraceReportEntry, variable: DwarfVar): TraceLocal
   return found
 }
 
+function sameSlot(read: TraceMemoryPrint, loc: DwarfVar['loc']): boolean {
+  if (loc.kind === 'fbreg') {
+    return read.baseLocal === undefined
+      && read.offset === loc.offset
+      && (read.indirect ?? 0) === (loc.indirect ?? 0)
+  }
+  if (loc.kind === 'local' && loc.indirect !== undefined) {
+    return read.baseLocal === loc.index && read.offset === loc.indirect && read.indirect === undefined
+  }
+  return false
+}
+
 function namedVariables(info: DwarfInfo, entry: TraceReportEntry, firstTrace: boolean): VariablePrint[] {
   const sub = findSubprogram(info, entry.functionName)
   if (!sub || sub.vars.length === 0) return []
@@ -797,9 +813,10 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry, firstTrace: bo
     })
   }
   for (const variable of sub.vars) {
-    if (variable.loc.kind === 'fbreg') {
+    if (variable.name === '__coro_frame' || variable.name === '__promise') continue
+    if (variable.loc.kind === 'fbreg' || (variable.loc.kind === 'local' && variable.loc.indirect !== undefined)) {
       // The entry local is the argument. A later line reads the frame slot.
-      const param = firstTrace ? parameterLocal(entry, variable) : undefined
+      const param = firstTrace && variable.loc.kind === 'fbreg' ? parameterLocal(entry, variable) : undefined
       if (param) {
         const size = typeByteSize(info, variable.type) || 4
         push(variable, bitsToBytes(param.bits, size))
@@ -807,7 +824,7 @@ function namedVariables(info: DwarfInfo, entry: TraceReportEntry, firstTrace: bo
       }
       for (const read of entry.memory ?? []) {
         if (read.post) continue
-        if (read.offset === variable.loc.offset) {
+        if (sameSlot(read, variable.loc)) {
           push(variable, read.bytes, pointedFollow(info, variable, read.follow), read.image, read.truncated, expandViewOf(read), read.elements)
         }
       }
@@ -974,7 +991,10 @@ function promoteContainerPosts(entry: TraceReportEntry, info: DwarfInfo | undefi
   for (const variable of sub.vars) {
     if (variable.loc.kind !== 'fbreg' || !containerOf(info, variable.type)) continue
     const offset = variable.loc.offset
-    const reads = (entry.memory ?? []).filter((read) => read.offset === offset)
+    const indirect = variable.loc.indirect ?? 0
+    const reads = (entry.memory ?? []).filter((read) =>
+      read.baseLocal === undefined && read.offset === offset && (read.indirect ?? 0) === indirect
+    )
     const after = reads.filter((read) => read.post).at(-1)
     if (!after) continue
     const before = reads.filter((read) => !read.post).at(-1)

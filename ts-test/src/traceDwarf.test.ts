@@ -564,6 +564,29 @@ describe('expandWalk', () => {
     expect(shallow.followed.map((item) => item.addr)).to.deep.equal([16])
     expect(shallow.cycles).to.deep.equal([])
   })
+
+  it('reads an int through a frame slot pointer and an addend', () => {
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const data = new DataView(memory.buffer)
+    const base = 100
+    const ptr = 200
+    data.setUint32(base + 92, ptr, true)
+    data.setInt32(ptr + 0xa0, 100, true)
+    data.setInt32(ptr + 0xa4, 50, true)
+    data.setInt32(base + 8, 7, true)
+    const reads = readPlanBytes(memory, base, [
+      { offset: 92, byteSize: 4, indirect: 0xa0 },
+      { offset: 92, byteSize: 4, indirect: 0xa4 },
+    ])
+    const direct = readPlanBytes(memory, base, [{ offset: 8, byteSize: 4 }])
+    const value = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, 4).getInt32(0, true)
+    expect(reads.map((read) => ({ offset: read.offset, indirect: read.indirect, value: value(read.bytes) }))).to.deep.equal([
+      { offset: 92, indirect: 0xa0, value: 100 },
+      { offset: 92, indirect: 0xa4, value: 50 },
+    ])
+    expect(value(direct[0]!.bytes)).to.equal(7)
+    expect(direct[0]!.indirect).to.equal(undefined)
+  })
 })
 
 async function compileAssoc(): Promise<Uint8Array> {

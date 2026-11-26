@@ -1,6 +1,6 @@
 import { expect } from 'chai'
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -141,6 +141,7 @@ describe('dwarf reader', function () {
   })
 
   it('reads libc++ string and vector as 12-byte containers', async function () {
+    this.timeout(15_000)
     if (!existsSync(CLANG) || !existsSync(WASM_LD) || !existsSync(LIBCXX) || !existsSync(LIBCXXABI)) {
       this.skip()
       return
@@ -352,6 +353,39 @@ describe('dwarf reader', function () {
     expect(malloc?.vars.find((variable) => variable.name === 'size')?.paramIndex).to.equal(0)
     const deleted = findSubprogram(info!, 'operator delete\\28void*\\2C\\20unsigned\\20long\\29')
     expect(deleted?.vars.some((variable) => variable.name === 'pointer')).to.equal(true)
+  })
+
+  it('names coroutine locals through the resume clone and location lists', function () {
+    const wasmPath = join(STACK_ROOT, 'daemonarium/rpc/rpc-cpp/build-web/examples/modules/dbg_calc_sender.wasm')
+    if (!existsSync(wasmPath)) {
+      this.skip()
+      return
+    }
+    const info = readDwarf(new Uint8Array(readFileSync(wasmPath)))
+    expect(info).to.be.ok
+    const resume = findSubprogram(info!, 'DbgCalcSender::play() (resume)')
+    expect(resume?.vars.find((variable) => variable.name === 'left')?.loc).to.deep.equal({
+      kind: 'fbreg',
+      offset: 92,
+      indirect: 0xa0,
+    })
+    expect(resume?.vars.find((variable) => variable.name === 'right')?.loc).to.deep.equal({
+      kind: 'fbreg',
+      offset: 92,
+      indirect: 0xa4,
+    })
+    const ramp = findSubprogram(info!, 'DbgCalcSender::play()')
+    expect(ramp?.vars.find((variable) => variable.name === 'left')?.loc).to.deep.equal({
+      kind: 'local',
+      index: 3,
+      indirect: 0xa0,
+    })
+    const wrapper = findSubprogram(info!, '.L_ZN13DbgCalcSender4playEv.__await_suspend_wrapper__await')
+    expect(wrapper).to.equal(ramp)
+    const plan = memoryPlanFor(info!, [{ locId: 1, functionName: 'DbgCalcSender::play() (resume)' }])
+    const planned = plan.get(1)?.vars.find((variable) => variable.offset === 92 && variable.indirect === 0xa0)
+    expect(planned?.byteSize).to.equal(4)
+    expect(planned?.baseLocal).to.equal(undefined)
   })
 
   it('plans one nest per nested container down to the given depth', () => {

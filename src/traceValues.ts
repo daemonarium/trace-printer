@@ -163,13 +163,15 @@ function slotBytes(
   frameIndex: number,
   locIds: Set<number>,
   offset: number,
-  seq: number
+  seq: number,
+  indirect = 0
 ): Uint8Array | undefined {
   let bytes: Uint8Array | undefined
   for (const event of memoryLog) {
     if (event.seq > seq) break
     if (event.post) continue
-    if (event.frameIndex !== frameIndex || event.offset !== offset || !locIds.has(event.locId)) continue
+    if (event.baseLocal !== undefined) continue
+    if (event.frameIndex !== frameIndex || event.offset !== offset || (event.indirect ?? 0) !== indirect || !locIds.has(event.locId)) continue
     bytes = event.bytes
   }
   return bytes
@@ -180,9 +182,10 @@ function pointerAddress(
   frameIndex: number,
   locIds: Set<number>,
   offset: number,
-  seq: number
+  seq: number,
+  indirect = 0
 ): number | undefined {
-  const bytes = slotBytes(memoryLog, frameIndex, locIds, offset, seq)
+  const bytes = slotBytes(memoryLog, frameIndex, locIds, offset, seq, indirect)
   if (!bytes || bytes.length < 4) return undefined
   return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true)
 }
@@ -227,7 +230,7 @@ function describeStore(
     const container = containerOf(dwarf, variable.type)
     if (container && store.image) {
       const inObject = byteSize > 0 && store.addr >= start && store.addr < start + byteSize
-      const object = slotBytes(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq)
+      const object = slotBytes(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq, variable.loc.indirect ?? 0)
       const span = object ? containerSpan(object, container.layout, container.elementSize) : undefined
       const inBuffer = !!span && store.addr >= span.addr && store.addr < span.addr + span.size
       if (inObject || inBuffer) {
@@ -242,7 +245,7 @@ function describeStore(
       fieldOffset = store.addr - start
     } else if (pointerFollowBytes(dwarf, variable.type) > 0) {
       slot = false
-      const pointee = pointerAddress(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq)
+      const pointee = pointerAddress(memoryLog, store.frameIndex, locIds, variable.loc.offset, store.seq, variable.loc.indirect ?? 0)
       const follow = pointerFollowBytes(dwarf, variable.type)
       const pointeeTypeRef = pointeeType(dwarf, variable.type)
       if (pointee !== undefined && pointeeTypeRef !== undefined && store.addr >= pointee && store.addr < pointee + follow) {
@@ -359,6 +362,8 @@ function attachMemory(
     const list = buckets.get(key) ?? []
     list.push({
       offset: event.offset,
+      ...(event.indirect !== undefined ? { indirect: event.indirect } : {}),
+      ...(event.baseLocal !== undefined ? { baseLocal: event.baseLocal } : {}),
       bytes: event.bytes,
       follow: event.follow,
       image: event.image,

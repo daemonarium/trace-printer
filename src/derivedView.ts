@@ -32,6 +32,22 @@ export interface StateField {
   value: TraceValue
 }
 
+/** Lines recorded from firstFrame through lastFrame, in frame order. */
+export function traceRowsForSegment(
+  tracesByFrame: readonly (readonly TraceLine[])[],
+  firstFrame: number,
+  lastFrame: number
+): TraceLine[] {
+  const rows: TraceLine[] = []
+  const start = Math.max(0, Math.floor(firstFrame))
+  const end = Math.min(tracesByFrame.length - 1, Math.floor(lastFrame))
+  for (let frame = start; frame <= end; frame++) {
+    const part = tracesByFrame[frame]
+    if (part) rows.push(...part)
+  }
+  return rows
+}
+
 export interface AnnotatedRead {
   name: string
   value?: unknown
