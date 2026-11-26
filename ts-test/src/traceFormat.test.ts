@@ -11,6 +11,8 @@ describe('traceFormat', () => {
     const line: TraceLine = {
       file: 'dbg_calc.hpp',
       line: 96,
+      column: 7,
+      functionName: 'DbgCalc::minus()',
       text: 'acc = acc - entered',
       variables: [
         {

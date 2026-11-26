@@ -75,7 +75,15 @@ the line:
 ```
 
 A missing file stays `trace: fn=calc block=block calc.c:11`. A block with
-no DWARF stays `trace: fn=5467 block=#2`. With no further selector, startup
+no DWARF stays `trace: fn=5467 block=#2`. Each structured trace row
+(`TraceLine`) also carries `functionName` and `column` from the loc map, so a
+view can tell a coroutine `.resume` clone from the original function. The
+debugger filter `visibleTraceEntries(..., hideCoroutineDispatch)` drops the
+resume dispatch: the function's first line, the `}` that closes it, and the
+descending empty column-3 probe of each `co_await`. A slice that stops on a
+later `co_await` keeps that line. The deck hides that
+dispatch always. The debugger's Dispatch switch does the same and starts on.
+With no further selector, startup
 (`_initialize` / `start`, `frameIndex` -1) is left out and every monitor
 frame is included. The `trace:` section counts printed block entries and
 omitted startup. `--trace-startup`, `--trace-frame`, and `--trace-request`

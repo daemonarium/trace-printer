@@ -36,6 +36,10 @@ export interface TraceVariable {
 export interface TraceLine {
   file: string
   line: number
+  /** Source column from the loc map. 0 when the module has no column. */
+  column?: number
+  /** Loc-map function, including a coroutine clone suffix such as `(resume)`. */
+  functionName?: string
   text: string
   variables: TraceVariable[]
 }
@@ -107,6 +111,8 @@ export function createTraceRegistry(): TypeRegistry {
     members: [
       member('file', stringType),
       member('line', uint32Type),
+      member('column', uint32Type),
+      member('functionName', stringType),
       member('text', stringType),
       member('variables', variableList),
     ],
@@ -209,6 +215,8 @@ function readTraceLine(value: JsonValue): TraceLine {
   return {
     file: String(row.file ?? ''),
     line: Number(row.line ?? 0),
+    column: Number(row.column ?? 0),
+    functionName: typeof row.functionName === 'string' ? row.functionName : '',
     text: String(row.text ?? ''),
     variables,
   }

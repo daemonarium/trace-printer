@@ -1153,6 +1153,7 @@ interface TracePiece {
   functionName?: string
   file?: string
   line?: number
+  column?: number
 }
 
 export type TraceRow = TraceLine
@@ -1266,6 +1267,8 @@ function renderTrace(input: ReportInput): RenderedTrace {
         list.push({
           file: piece.file ?? '',
           line: piece.line ?? 0,
+          column: piece.column ?? 0,
+          functionName: piece.functionName ?? '',
           text: piece.sourceText ?? '',
           variables: piece.variables.filter((variable) => shown.has(variable.name)),
         })
@@ -1302,6 +1305,7 @@ function renderTrace(input: ReportInput): RenderedTrace {
       functionName: entry.functionName,
       file: entry.file,
       line: entry.line,
+      column: entry.column,
       vars: columns.printed,
       variables: columns.variables,
       sourceReads,
