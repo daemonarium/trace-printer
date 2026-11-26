@@ -9,11 +9,13 @@ import { memoryPlanFor, readDwarf } from './dwarfReader.js'
 import { SourceIndex } from './sourceIndex.js'
 import { traceRowsByFrame, traceRowsForFrame, type TraceRow } from './report.js'
 import { attachTraceValues, joinTrace } from './traceValues.js'
+import type { TraceFault } from './derivedView.js'
+import type { TraceLine } from './traceFormat.js'
 
 export type { TraceRow }
 export type { TraceAccess, TraceField, TraceLine, TraceValue, TraceValueKind, TraceVariable } from './traceFormat.js'
 export { arrayValue, formatTraceAssignment, formatTraceValue, scalarValue, structValue } from './traceFormat.js'
-export type { AnnotatedRead, DerivedRecording, StateField, StateSample } from './derivedView.js'
+export type { AnnotatedRead, DerivedRecording, StateField, StateSample, TraceFault } from './derivedView.js'
 export {
   rpcValueToTraceValue,
   splitStateSamples,
@@ -124,6 +126,52 @@ async function replayTraced(runtime: ReplayRuntime, atIndex: number): Promise<Tr
   return { copy, entries, dwarf, target }
 }
 
+const FAULT_FRAMES = new Set(['process_error_event', 'process_killed_event'])
+
+function lastSourceRow(rows: readonly TraceLine[] | undefined): TraceLine | null {
+  if (!rows) return null
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]
+    if (row && row.line > 0) return row
+  }
+  return null
+}
+
+export interface RecordingTrace {
+  rowsByFrame: TraceLine[][]
+  fault: TraceFault | null
+}
+
+/**
+ * The recording's stopping point. A wasm trap wins. Otherwise a lifecycle
+ * frame with an error string is the fault. A clean run has none.
+ */
+export function traceFault(
+  state: { index: number; lastError?: { message: string } },
+  frames: readonly { typeName: string; header: { error?: unknown } }[],
+  rowsByFrame: readonly (readonly TraceLine[])[],
+): TraceFault | null {
+  if (state.lastError) {
+    const frameIndex = Math.max(0, state.index - 1)
+    return {
+      frameIndex,
+      message: state.lastError.message,
+      row: lastSourceRow(rowsByFrame[frameIndex]),
+    }
+  }
+  const frameIndex = state.index - 1
+  const frame = frameIndex >= 0 ? frames[frameIndex] : undefined
+  if (!frame || !FAULT_FRAMES.has(frame.typeName)) return null
+  const raw = frame.header.error
+  const message = typeof raw === 'string' ? raw : raw == null ? '' : String(raw)
+  if (!message) return null
+  return {
+    frameIndex,
+    message,
+    row: lastSourceRow(rowsByFrame[frameIndex]),
+  }
+}
+
 function tracedReport(replay: TracedReplay, files: Map<string, string>) {
   return {
     dump: replay.copy.dump,
@@ -159,15 +207,20 @@ export async function messageTraceRows(
 
 /**
  * Replay a copy through the recording and return the changed lines of every frame.
- * A fault keeps the frames that ran. The caller's runtime is left untouched.
+ * A fault keeps the frames that ran, plus the stopping line and its message.
+ * The caller's runtime is left untouched.
  */
 export async function recordingTraceRows(
   runtime: ReplayRuntime,
   sourceFiles: ReadonlyMap<string, string> = new Map(),
   loadSource?: TraceSourceLoader
-): Promise<TraceRow[][]> {
+): Promise<RecordingTrace> {
   const replay = await replayTraced(runtime, Number.POSITIVE_INFINITY)
-  if (!replay) return []
+  if (!replay) return { rowsByFrame: [], fault: null }
   const files = await withLoadedSources(replay.entries, sourceFiles, loadSource)
-  return traceRowsByFrame(tracedReport(replay, files))
+  const rowsByFrame = traceRowsByFrame(tracedReport(replay, files))
+  return {
+    rowsByFrame,
+    fault: traceFault(replay.copy.state, replay.copy.frames, rowsByFrame),
+  }
 }

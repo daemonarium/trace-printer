@@ -13,8 +13,16 @@ import {
  * a string enum, arrays, and the existing trace_line / trace_value objects.
  * No codec is built here.
  */
+/** Why a recording stopped, and the last source line of that frame. */
+export interface TraceFault {
+  frameIndex: number
+  message: string
+  row: TraceLine | null
+}
+
 export interface DerivedRecording {
   tracesByFrame: TraceLine[][]
+  fault: TraceFault | null
   samples: StateSample[]
 }
 

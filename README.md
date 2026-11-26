@@ -83,6 +83,9 @@ resume dispatch: the function's first line, the `}` that closes it, and the
 descending empty column-3 probe of each `co_await`. A slice that stops on a
 later `co_await` keeps that line. The deck hides that
 dispatch always. The debugger's Dispatch switch does the same and starts on.
+`recordingTraceRows` returns those rows and a `TraceFault`: the frame where
+replay stopped, the error text, and the last source line of that frame. The
+deck and the debugger paint that line red and print the message beside it.
 With no further selector, startup
 (`_initialize` / `start`, `frameIndex` -1) is left out and every monitor
 frame is included. The `trace:` section counts printed block entries and
